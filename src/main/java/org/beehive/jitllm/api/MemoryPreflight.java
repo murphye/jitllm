@@ -236,7 +236,8 @@ final class MemoryPreflight {
         if (pathStr == null
                 || pathStr.isBlank()
                 || policy.prefillBatchSize() <= 1
-                || !(model.configuration() instanceof MuseGlimmerConfiguration targetCfg)) {
+                || !(model.configuration() instanceof MuseGlimmerConfiguration targetCfg)
+                || !BatchPrefillDecodeForwardPlan.gpuBackendSupportsDFlash2()) {
             return new long[] {0L, 0L};
         }
         Path dflashPath = Path.of(pathStr);

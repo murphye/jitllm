@@ -1072,7 +1072,8 @@ public final class TokenGenerationLoop {
                 && model instanceof org.beehive.jitllm.model.museglimmer.MuseGlimmer museGlimmer
                 && state instanceof org.beehive.jitllm.inference.state.MuseGlimmerState museState
                 && org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Runner
-                        .supportsSampler(sampler)) {
+                        .supportsSampler(sampler, state.executionPolicy().samplingResidency())) {
+            java.util.function.Consumer<String> echoSink = echo ? System.err::print : null;
             return org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Runner.generate(
                     museGlimmer,
                     museState,
@@ -1082,7 +1083,7 @@ public final class TokenGenerationLoop {
                     stopTokens,
                     maxTokens,
                     sampler,
-                    echo,
+                    echoSink,
                     onTokenGenerated,
                     dflashPlan);
         }

@@ -139,27 +139,37 @@ public final class SpeculativeVerifier {
         return new VerificationResult(buf, nDraft, nDraft + 1);
     }
 
-    /** Computes temperature-scaled (and optionally top-p truncated) target probabilities in-place. */
+    /**
+     * Computes temperature-scaled (and optionally top-p truncated) target probabilities in-place,
+     * matching {@code FloatArrayUtils.divideInPlace} / {@code FloatArrayUtils.softmaxInPlace} and
+     * {@link ToppSampler#truncateInPlace} bit-for-bit.
+     */
     public static void computeTargetProbs(float[] logits, float temperature, float topP, float[] out) {
         int n = logits.length;
-        float invT = 1.0f / temperature;
         float max = Float.NEGATIVE_INFINITY;
         for (int i = 0; i < n; i++) {
-            float v = logits[i] * invT;
+            float v = logits[i] / temperature;
             out[i] = v;
             if (v > max) {
                 max = v;
             }
         }
-        double sum = 0.0;
+        float sum = 0.0f;
         for (int i = 0; i < n; i++) {
-            float e = (float) Math.exp(out[i] - max);
+            float x = out[i] - max;
+            float e = x < -104.0f ? 0.0f : (float) Math.exp(x);
             out[i] = e;
             sum += e;
         }
-        float invSum = (float) (1.0 / sum);
-        for (int i = 0; i < n; i++) {
-            out[i] *= invSum;
+        if (sum == 0.0f) {
+            float uniform = 1.0f / n;
+            for (int i = 0; i < n; i++) {
+                out[i] = uniform;
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                out[i] = out[i] / sum;
+            }
         }
 
         if (topP > 0.0f && topP < 1.0f) {

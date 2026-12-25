@@ -301,7 +301,7 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
                             : null);
             return false;
         }
-        if (!PackedActivationTasks.enabled() && !PrefillFragments.enabled()) {
+        if (!gpuBackendSupportsDFlash2()) {
             LOGGER.log(
                     System.Logger.Level.WARNING,
                     "DFlash2 experimental GPU path requires DP4A or matrix-fragment support; disabling DFlash2");
@@ -360,6 +360,11 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
             }
         }
         return true;
+    }
+
+    /** Whether the current GPU backend supports either DP4A or matrix-fragment DFlash2 kernels. */
+    public static boolean gpuBackendSupportsDFlash2() {
+        return PackedActivationTasks.enabled() || PrefillFragments.enabled();
     }
 
     /**

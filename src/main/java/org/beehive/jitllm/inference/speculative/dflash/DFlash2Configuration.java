@@ -117,6 +117,17 @@ public final class DFlash2Configuration {
         if (targetLayers == null || targetLayers.length == 0) {
             throw new IllegalArgumentException("targetLayers must be non-empty");
         }
+        for (int i = 0; i < targetLayers.length; i++) {
+            if (targetLayers[i] < 0) {
+                throw new IllegalArgumentException(
+                        "targetLayers[" + i + "] must be non-negative: " + targetLayers[i]);
+            }
+            if (i > 0 && targetLayers[i] <= targetLayers[i - 1]) {
+                throw new IllegalArgumentException(
+                        "targetLayers must be strictly increasing (no duplicates or inversions): "
+                                + Arrays.toString(targetLayers));
+            }
+        }
         if (maskTokenId < 0 || maskTokenId >= vocabSize) {
             throw new IllegalArgumentException(
                     "maskTokenId out of vocab range: " + maskTokenId + " / " + vocabSize);

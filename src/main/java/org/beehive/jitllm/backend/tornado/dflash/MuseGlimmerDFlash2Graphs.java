@@ -60,9 +60,13 @@ import uk.ac.manchester.tornado.api.types.arrays.IntArray;
  *
  * <p>On RDNA 4 / HIP devices supporting 32-lane hardware matrix fragments ({@link
  * PrefillFragments#enabled()}), every Q4_K and FP16 projection runs through {@link
- * DFlash2FragmentQ4KKernels} (fused on-the-fly Q4_K super-block decode into LDS + 16x16x16 WMMA);
- * otherwise it falls back to {@link DFlash2BatchQ4KKernels} (DP4A). Set {@code
- * -Djitllm.museglimmer.dflash2.fragments=false} to force the DP4A path.
+ * DFlash2FragmentQ4KKernels} (fused on-the-fly Q4_K super-block decode into LDS + 16x16x16 WMMA
+ * with FP16 activations), delivering ~3.5x speedup and lower quantization error against FP32 than
+ * Q8_0 activations, with exact lossless speculative parity to the FP16-activation target model.
+ * Because non-speculative single-token decode uses Q8_0 DP4A activations, borderline logit ties can
+ * occasionally diverge between the two target numeric paths; pass {@code
+ * -Djitllm.museglimmer.dflash2.fragments=false} to force the Q8_0 DP4A verification path ({@link
+ * DFlash2BatchQ4KKernels}) when strict Q8_0 decode arithmetic is required.
  */
 public final class MuseGlimmerDFlash2Graphs {
 

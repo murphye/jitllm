@@ -253,6 +253,7 @@ public final class ModelLoader {
                             || name.endsWith(".attn_k.weight")
                             || name.endsWith(".attn_v.weight")
                             || name.endsWith(".attn_output.weight")
+                            || name.endsWith(".attn_gate.weight")
                             || name.endsWith(".attn_output_gate.weight")
                             || name.endsWith(".ffn_gate.weight")
                             || name.endsWith(".ffn_down.weight")

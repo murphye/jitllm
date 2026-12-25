@@ -23,6 +23,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import java.lang.foreign.MemorySegment;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -40,11 +41,13 @@ import org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Runner;
 import org.beehive.jitllm.backend.tornado.memory.TornadoMemoryModel;
 import org.beehive.jitllm.backend.tornado.plan.BatchPrefillDecodeForwardPlan;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.backend.tornado.utils.FloatArrayUtils;
 import org.beehive.jitllm.format.GGMLType;
 import org.beehive.jitllm.inference.CancellableTokenConsumer;
 import org.beehive.jitllm.inference.GenerationCursor;
 import org.beehive.jitllm.inference.Logits;
 import org.beehive.jitllm.inference.op.CpuOperations;
+import org.beehive.jitllm.inference.sampler.Sampler;
 import org.beehive.jitllm.inference.sampler.ToppSampler;
 import org.beehive.jitllm.inference.speculative.dflash.DFlash2StandardWeights.LayerWeights;
 import org.beehive.jitllm.inference.speculative.dflash.DFlash2StandardWeights.LoadedTensor;
@@ -54,6 +57,7 @@ import org.beehive.jitllm.inference.weights.standard.MuseGlimmerStandardWeights;
 import org.beehive.jitllm.inference.weights.tornado.MuseGlimmerTornadoWeights;
 import org.beehive.jitllm.model.loader.DFlash2Loader;
 import org.beehive.jitllm.model.loader.RopeFrequencies;
+import org.beehive.jitllm.model.museglimmer.MuseGlimmer;
 import org.beehive.jitllm.model.museglimmer.MuseGlimmerConfiguration;
 import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.backend.Device;
@@ -67,6 +71,7 @@ import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.runtime.tensor.Shape;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
+import org.beehive.jitllm.tokenizer.Tokenizer;
 import org.junit.Test;
 
 /**
@@ -1050,5 +1055,267 @@ public class DFlash2CoreTest {
                 normType,
                 mainType,
                 mainType.dataType());
+    }
+
+    // ── Round 2 review regression tests ─────────────────────────────────────
+
+    @Test
+    public void configurationRejectsUnorderedDuplicateAndNegativeTargetLayers() {
+        int[][] invalidTargetLayers = {
+            {2, 2}, // duplicate
+            {14, 2}, // out of order
+            {-1, 2}, // negative
+            {2, 14, 14, 26}, // duplicate in middle
+        };
+        for (int[] tl : invalidTargetLayers) {
+            boolean threw = false;
+            try {
+                new DFlash2Configuration(
+                        2, 16, 32, 4, 2, 4, 32, 64, 1e-5f, 10000.0f, 8, 4, 2, 4, 8, 4, tl, 31,
+                        0.0f, 0.0f, 0.0f, false);
+            } catch (IllegalArgumentException expected) {
+                threw = true;
+            }
+            assertTrue("Expected invalid targetLayers to be rejected", threw);
+        }
+    }
+
+    @Test
+    public void validateTensorShapesRejectsMalformedDimensionsAndTruncatedSegments() {
+        DFlash2Configuration cfg =
+                new DFlash2Configuration(
+                        1, 16, 32, 4, 2, 4, 32, 64, 1e-5f, 10000.0f, 8, 4, 2, 4, 8, 4,
+                        new int[] {1, 3}, 31, 0.0f, 0.0f, 0.0f, false);
+        DFlash2StandardWeights valid = shapedDraftWeights(cfg, Shape.of(cfg.encoderInputDim(), cfg.dim()), null, Shape.of(cfg.dim(), cfg.convKernelSize(), 2));
+        // Valid 3D [dim, convKernel, 2] attn_conv_base and 2D [dim, 2*convKernel] ffn_conv_base pass.
+        DFlash2Loader.validateTensorShapes(cfg, valid);
+
+        // Wrong fc.weight shape must fail.
+        DFlash2StandardWeights badFc =
+                shapedDraftWeights(
+                        cfg,
+                        Shape.of(cfg.encoderInputDim() - 1, cfg.dim()),
+                        null,
+                        Shape.of(cfg.dim(), cfg.convKernelSize(), 2));
+        assertThrowsRuntime(() -> DFlash2Loader.validateTensorShapes(cfg, badFc), "fc.weight");
+
+        // Truncated backing segment on fc.weight must fail.
+        DFlash2StandardWeights truncFc =
+                shapedDraftWeights(
+                        cfg,
+                        Shape.of(cfg.encoderInputDim(), cfg.dim()),
+                        MemorySegment.ofArray(new byte[16]),
+                        Shape.of(cfg.dim(), cfg.convKernelSize(), 2));
+        assertThrowsRuntime(
+                () -> DFlash2Loader.validateTensorShapes(cfg, truncFc), "backing segment too small");
+
+        // Wrong conv_base shape must fail.
+        DFlash2StandardWeights badConv =
+                shapedDraftWeights(
+                        cfg,
+                        Shape.of(cfg.encoderInputDim(), cfg.dim()),
+                        null,
+                        Shape.of(cfg.dim(), 1));
+        assertThrowsRuntime(
+                () -> DFlash2Loader.validateTensorShapes(cfg, badConv), "attn_conv_base");
+    }
+
+    @Test
+    public void computeTargetProbsMatchesFloatArrayUtilsBitForBitOnBorderlineTopP() {
+        // Exact Codex counterexample where double vs float softmax flips nucleus membership at
+        // topP = 0.9: FloatArrayUtils keeps only token 0; double softmax would retain token 2.
+        float[] borderline = {0.0f, -2.9777722f, -2.81f};
+        float[] expected = borderline.clone();
+        FloatArrayUtils.divideInPlace(expected, 0, expected.length, 1.0f);
+        FloatArrayUtils.softmaxInPlace(expected, 0, expected.length);
+        ToppSampler.truncateInPlace(expected, 0.9f);
+
+        float[] actual = new float[borderline.length];
+        SpeculativeVerifier.computeTargetProbs(borderline, 1.0f, 0.9f, actual);
+
+        assertArrayEquals(expected, actual, 0.0f);
+        assertEquals(1.0f, actual[0], 0.0f);
+        assertEquals(0.0f, actual[1], 0.0f);
+        assertEquals(0.0f, actual[2], 0.0f);
+
+        // Randomized check with non-unit temperature and underflow values (< -104).
+        Random rnd = new Random(99L);
+        float[] logits = new float[64];
+        for (int i = 0; i < logits.length; i++) {
+            logits[i] = (i % 7 == 0) ? -200.0f : (float) (rnd.nextGaussian() * 2.5);
+        }
+        float[] ref = logits.clone();
+        FloatArrayUtils.divideInPlace(ref, 0, ref.length, 0.7f);
+        FloatArrayUtils.softmaxInPlace(ref, 0, ref.length);
+        ToppSampler.truncateInPlace(ref, 0.9f);
+
+        float[] got = new float[logits.length];
+        SpeculativeVerifier.computeTargetProbs(logits, 0.7f, 0.9f, got);
+        assertArrayEquals(ref, got, 0.0f);
+    }
+
+    @Test
+    public void supportsSamplerRespectsSamplingResidency() {
+        Sampler stochastic = Sampler.selectSampler(32, 0.7f, 0.9f, 42L);
+        Sampler custom = logits -> 0;
+
+        assertTrue(
+                MuseGlimmerDFlash2Runner.supportsSampler(
+                        Sampler.TENSOR_ARGMAX, ExecutionPolicy.SamplingResidency.HOST));
+        assertTrue(
+                MuseGlimmerDFlash2Runner.supportsSampler(
+                        Sampler.TENSOR_ARGMAX, ExecutionPolicy.SamplingResidency.DEVICE));
+        assertTrue(
+                MuseGlimmerDFlash2Runner.supportsSampler(
+                        stochastic, ExecutionPolicy.SamplingResidency.HOST));
+        assertFalse(
+                "Stochastic host sampler must fall back when DEVICE sampling residency is active",
+                MuseGlimmerDFlash2Runner.supportsSampler(
+                        stochastic, ExecutionPolicy.SamplingResidency.DEVICE));
+        assertFalse(
+                MuseGlimmerDFlash2Runner.supportsSampler(
+                        custom, ExecutionPolicy.SamplingResidency.HOST));
+        assertFalse(
+                MuseGlimmerDFlash2Runner.supportsSampler(
+                        custom, ExecutionPolicy.SamplingResidency.DEVICE));
+    }
+
+    @Test
+    public void emitBatchPollsCancellationOnFinalBudgetedTokenAndForwardsEchoSink() {
+        int[] cursorBox = {5};
+        GenerationCursor cursor = cursorFor(cursorBox);
+        List<Integer> gen = new ArrayList<>();
+        int[] cancelPolls = {0};
+        CancellableTokenConsumer cancelOnBudgetToken =
+                new CancellableTokenConsumer() {
+                    int seen;
+
+                    @Override
+                    public void accept(int value) {
+                        seen++;
+                    }
+
+                    @Override
+                    public boolean cancellationRequested() {
+                        cancelPolls[0]++;
+                        return seen >= 2;
+                    }
+                };
+
+        StringBuilder echoed = new StringBuilder();
+        Tokenizer stubTokenizer =
+                new Tokenizer() {
+                    @Override
+                    public String regexPattern() {
+                        return "";
+                    }
+
+                    @Override
+                    public Map<String, Integer> getSpecialTokens() {
+                        return Map.of();
+                    }
+
+                    @Override
+                    public boolean isSpecialToken(int tokenIndex) {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean shouldDisplayToken(int token) {
+                        return true;
+                    }
+
+                    @Override
+                    public List<Integer> encode(String text, Set<String> allowedSpecial) {
+                        return List.of();
+                    }
+
+                    @Override
+                    public List<Integer> encodeAsList(String text) {
+                        return List.of();
+                    }
+
+                    @Override
+                    public String decode(List<Integer> tokens) {
+                        return "<" + tokens.get(0) + ">";
+                    }
+                };
+        MuseGlimmer stubModel = new MuseGlimmer(null, stubTokenizer, null, null);
+
+        // Budget is exactly 2: cancellationRequested() MUST still be polled on the 2nd token!
+        var outcome =
+                MuseGlimmerDFlash2Runner.emitBatchAndAdvanceCursor(
+                        new int[] {10, 11, 12},
+                        gen,
+                        2,
+                        Set.of(99),
+                        cursor,
+                        stubModel,
+                        echoed::append,
+                        cancelOnBudgetToken);
+        assertTrue(outcome.stopped());
+        assertEquals(2, outcome.emittedCount());
+        assertEquals(2, cancelPolls[0]);
+        assertEquals(11, cursorBox[0]);
+        assertEquals("<10><11>", echoed.toString());
+    }
+
+    private static void assertThrowsRuntime(Runnable action, String expectedSubstring) {
+        try {
+            action.run();
+        } catch (RuntimeException expected) {
+            assertTrue(
+                    "Expected message containing '"
+                            + expectedSubstring
+                            + "' but got: "
+                            + expected.getMessage(),
+                    expected.getMessage() != null
+                            && expected.getMessage().contains(expectedSubstring));
+            return;
+        }
+        throw new AssertionError("Expected RuntimeException containing '" + expectedSubstring + "'");
+    }
+
+    private static DFlash2StandardWeights shapedDraftWeights(
+            DFlash2Configuration c, Shape fcShape, MemorySegment fcRaw, Shape attnConvBaseShape) {
+        int dim = c.dim();
+        int qDim = c.qDim();
+        int kvDim = c.kvDim();
+        int hidden = c.hiddenDim();
+        int convProj = c.convProjectedDim();
+        LoadedTensor fc =
+                new LoadedTensor(
+                        onesTensor(c.encoderInputDim() * dim), fcRaw, DataType.F32, fcShape);
+        LayerWeights lw =
+                new LayerWeights(
+                        shapedTensor(Shape.of(dim)),
+                        shapedTensor(attnConvBaseShape),
+                        shapedTensor(Shape.of(dim, convProj)),
+                        shapedTensor(Shape.of(dim, qDim)),
+                        shapedTensor(Shape.of(dim, kvDim)),
+                        shapedTensor(Shape.of(dim, kvDim)),
+                        shapedTensor(Shape.of(qDim, dim)),
+                        shapedTensor(Shape.of(c.headSize())),
+                        shapedTensor(Shape.of(c.headSize())),
+                        shapedTensor(Shape.of(dim)),
+                        shapedTensor(Shape.of(dim, 2 * c.convKernelSize())),
+                        shapedTensor(Shape.of(dim, convProj)),
+                        shapedTensor(Shape.of(dim, hidden)),
+                        shapedTensor(Shape.of(hidden, dim)),
+                        shapedTensor(Shape.of(dim, hidden)));
+        return new DFlash2StandardWeights(
+                fc,
+                shapedTensor(Shape.of(dim)),
+                shapedTensor(Shape.of(dim)),
+                shapedTensor(Shape.of(dim, c.selectorRank())),
+                shapedTensor(Shape.of(c.selectorRank(), c.vocabSize())),
+                shapedTensor(Shape.of(c.selectorRank(), c.vocabSize())),
+                new LayerWeights[] {lw},
+                RopeFrequencies.precomputeInverseFrequencies(c.headSize(), c.ropeTheta()));
+    }
+
+    private static LoadedTensor shapedTensor(Shape shape) {
+        return new LoadedTensor(
+                onesTensor((int) shape.elementCount()), null, DataType.F32, shape);
     }
 }

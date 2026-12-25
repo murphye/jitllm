@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.SplittableRandom;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import org.beehive.jitllm.auxiliary.RunMetrics;
 import org.beehive.jitllm.backend.tornado.TornadoBatchPrefillPass;
@@ -39,6 +40,7 @@ import org.beehive.jitllm.inference.state.MuseGlimmerState;
 import org.beehive.jitllm.inference.weights.tornado.MuseGlimmerTornadoWeights;
 import org.beehive.jitllm.model.museglimmer.MuseGlimmer;
 import org.beehive.jitllm.model.museglimmer.MuseGlimmerConfiguration;
+import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 import org.beehive.jitllm.tensor.standard.Q4_0FloatTensor;
 import org.beehive.jitllm.tensor.standard.Q4_1FloatTensor;
@@ -79,13 +81,29 @@ public final class MuseGlimmerDFlash2Runner {
     }
 
     /**
-     * Whether {@code sampler} is supported for exact lossless DFlash2 verification (greedy argmax
-     * or plain temperature/top-p sampling). Stateful penalty samplers and custom callbacks fall
-     * back cleanly to non-speculative single-token decode.
+     * Whether {@code sampler} is supported for exact lossless DFlash2 verification under host
+     * sampling residency.
      */
     public static boolean supportsSampler(Sampler sampler) {
-        return sampler == Sampler.TENSOR_ARGMAX
-                || sampler instanceof Sampler.TemperatureTopPSampler;
+        return supportsSampler(sampler, ExecutionPolicy.SamplingResidency.HOST);
+    }
+
+    /**
+     * Whether {@code sampler} is supported for exact lossless DFlash2 verification under {@code
+     * samplingResidency}. Greedy argmax ({@link Sampler#TENSOR_ARGMAX}) runs on-device without
+     * logits transfer and is supported under both {@code HOST} and {@code DEVICE} residency; plain
+     * temperature/top-p sampling transfers target logits to the host and is therefore only
+     * supported under {@code HOST} residency. Stateful penalty samplers, custom callbacks, and
+     * stochastic samplers under {@code DEVICE} residency fall back cleanly to non-speculative
+     * single-token decode.
+     */
+    public static boolean supportsSampler(
+            Sampler sampler, ExecutionPolicy.SamplingResidency samplingResidency) {
+        if (sampler == Sampler.TENSOR_ARGMAX) {
+            return true;
+        }
+        return samplingResidency == ExecutionPolicy.SamplingResidency.HOST
+                && sampler instanceof Sampler.TemperatureTopPSampler;
     }
 
     /**
@@ -103,6 +121,38 @@ public final class MuseGlimmerDFlash2Runner {
             int maxTokens,
             Sampler sampler,
             boolean echo,
+            IntConsumer onTokenGenerated,
+            TornadoVMMasterPlanBatchPrefillDecode plan) {
+        Consumer<String> echoSink =
+                echo ? msg -> LOGGER.log(System.Logger.Level.DEBUG, msg) : null;
+        return generate(
+                model,
+                state,
+                cursor,
+                startPosition,
+                promptTokens,
+                stopTokens,
+                maxTokens,
+                sampler,
+                echoSink,
+                onTokenGenerated,
+                plan);
+    }
+
+    /**
+     * Runs batched target prefill and DFlash2 speculative decoding, forwarding echoed prompt and
+     * generated text fragments to {@code echoSink} when non-null.
+     */
+    public static List<Integer> generate(
+            MuseGlimmer model,
+            MuseGlimmerState state,
+            GenerationCursor cursor,
+            int startPosition,
+            List<Integer> promptTokens,
+            Set<Integer> stopTokens,
+            int maxTokens,
+            Sampler sampler,
+            Consumer<String> echoSink,
             IntConsumer onTokenGenerated,
             TornadoVMMasterPlanBatchPrefillDecode plan) {
         long startNanos = System.nanoTime();
@@ -178,15 +228,13 @@ public final class MuseGlimmerDFlash2Runner {
             }
         }
 
-        if (echo) {
-            StringBuilder sb = new StringBuilder();
+        if (echoSink != null) {
             for (int b = 0; b < prefillCount; b++) {
                 int echoed = promptTokens.get(Math.min(b, promptSize - 1));
-                sb.append(
+                echoSink.accept(
                         Tokenizer.replaceControlCharacters(
                                 model.tokenizer().decode(List.of(echoed))));
             }
-            LOGGER.log(System.Logger.Level.DEBUG, sb.toString());
         }
 
         if (promptSize > 0) {
@@ -230,7 +278,7 @@ public final class MuseGlimmerDFlash2Runner {
                 firstGenerated = sampleCategorical(probs, rng);
             }
 
-            emitToken(firstGenerated, generatedTokens, model, echo, onTokenGenerated);
+            emitToken(firstGenerated, generatedTokens, model, echoSink, onTokenGenerated);
             if (!isStopToken(firstGenerated, stopTokens)) {
                 cursor.advance(firstGenerated);
             }
@@ -293,9 +341,10 @@ public final class MuseGlimmerDFlash2Runner {
                     SpeculativeVerifier.computeTargetProbs(logitsRows[0], temperature, topP, probs);
                     nextToken = sampleCategorical(probs, rng);
                 }
-                emitToken(nextToken, generatedTokens, model, echo, onTokenGenerated);
+                emitToken(nextToken, generatedTokens, model, echoSink, onTokenGenerated);
                 if (!isStopToken(nextToken, stopTokens)) {
                     cursor.advance(nextToken);
+                    isCancelled(onTokenGenerated);
                 }
                 runInjectVerify(plan, graphs, dflash, pos, 1);
                 dflash.draftInjectedUpTo = pos + 1;
@@ -366,7 +415,7 @@ public final class MuseGlimmerDFlash2Runner {
                             stopTokens,
                             cursor,
                             model,
-                            echo,
+                            echoSink,
                             onTokenGenerated);
             boolean stopped = outcome.stopped();
             int actualEmitted = outcome.emittedCount();
@@ -694,10 +743,36 @@ public final class MuseGlimmerDFlash2Runner {
             MuseGlimmer model,
             boolean echo,
             IntConsumer onTokenGenerated) {
+        Consumer<String> echoSink =
+                echo ? msg -> LOGGER.log(System.Logger.Level.DEBUG, msg) : null;
+        return emitBatchAndAdvanceCursor(
+                emittedBatch,
+                generatedTokens,
+                generatedTokenBudget,
+                stopTokens,
+                cursor,
+                model,
+                echoSink,
+                onTokenGenerated);
+    }
+
+    /**
+     * Emits tokens from {@code emittedBatch}, forwarding echoed token text to {@code echoSink} when
+     * non-null.
+     */
+    public static BatchEmitOutcome emitBatchAndAdvanceCursor(
+            int[] emittedBatch,
+            List<Integer> generatedTokens,
+            int generatedTokenBudget,
+            Set<Integer> stopTokens,
+            GenerationCursor cursor,
+            MuseGlimmer model,
+            Consumer<String> echoSink,
+            IntConsumer onTokenGenerated) {
         int actualEmitted = 0;
         boolean stopped = false;
         for (int tok : emittedBatch) {
-            emitToken(tok, generatedTokens, model, echo, onTokenGenerated);
+            emitToken(tok, generatedTokens, model, echoSink, onTokenGenerated);
             actualEmitted++;
             if (!isStopToken(tok, stopTokens)) {
                 cursor.advance(tok);
@@ -719,11 +794,10 @@ public final class MuseGlimmerDFlash2Runner {
             int token,
             List<Integer> generatedTokens,
             MuseGlimmer model,
-            boolean echo,
+            Consumer<String> echoSink,
             IntConsumer onTokenGenerated) {
-        if (echo) {
-            LOGGER.log(
-                    System.Logger.Level.DEBUG,
+        if (echoSink != null) {
+            echoSink.accept(
                     Tokenizer.replaceControlCharacters(model.tokenizer().decode(List.of(token))));
         }
         generatedTokens.add(token);
@@ -742,9 +816,11 @@ public final class MuseGlimmerDFlash2Runner {
             int generatedTokenBudget,
             Set<Integer> stopTokens,
             IntConsumer onTokenGenerated) {
-        return generatedCount >= generatedTokenBudget
-                || isStopToken(token, stopTokens)
-                || isCancelled(onTokenGenerated);
+        if (isStopToken(token, stopTokens)) {
+            return true;
+        }
+        boolean cancelled = isCancelled(onTokenGenerated);
+        return cancelled || generatedCount >= generatedTokenBudget;
     }
 
     private static boolean isCancelled(IntConsumer onTokenGenerated) {

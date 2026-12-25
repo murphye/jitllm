@@ -177,7 +177,132 @@ public final class DFlash2Loader {
                         selectorNext,
                         layers,
                         ropeInvFreq);
+        validateTensorShapes(config, weights);
         return new DFlash2DraftModel(config, weights);
+    }
+
+    /**
+     * Validates that every loaded DFlash2 tensor's dimensions and backing byte segment match {@code
+     * config}, preventing out-of-bounds GPU reads on malformed or truncated GGUF files.
+     */
+    public static void validateTensorShapes(
+            DFlash2Configuration config, DFlash2StandardWeights weights) {
+        int dim = config.dim();
+        int encIn = config.encoderInputDim();
+        int qDim = config.qDim();
+        int kvDim = config.kvDim();
+        int hidden = config.hiddenDim();
+        int headSize = config.headSize();
+        int convKernel = config.convKernelSize();
+        int convProj = config.convProjectedDim();
+        int rank = config.selectorRank();
+        int vocab = config.vocabSize();
+
+        validateMatrixShape("fc.weight", weights.fc, encIn, dim);
+        validateVectorShape("enc.output_norm.weight", weights.encOutputNorm, dim);
+        validateVectorShape("output_norm.weight", weights.outputNorm, dim);
+        validateMatrixShape("selector_hidden.weight", weights.selectorHidden, dim, rank);
+        validateMatrixShape("selector_predecessor.weight", weights.selectorPredecessor, rank, vocab);
+        validateMatrixShape("selector_successor.weight", weights.selectorSuccessor, rank, vocab);
+
+        if (weights.layers.length != config.blockCount()) {
+            throw malformed(
+                    "expected "
+                            + config.blockCount()
+                            + " draft layers, got "
+                            + weights.layers.length);
+        }
+        for (int i = 0; i < config.blockCount(); i++) {
+            String p = "blk." + i + ".";
+            LayerWeights lw = weights.layers[i];
+            validateVectorShape(p + "attn_norm.weight", lw.attnNorm(), dim);
+            validateConvBaseShape(p + "attn_conv_base", lw.attnConvBase(), dim, convKernel);
+            validateMatrixShape(p + "attn_conv_proj.weight", lw.attnConvProj(), dim, convProj);
+            validateMatrixShape(p + "attn_q.weight", lw.wq(), dim, qDim);
+            validateMatrixShape(p + "attn_k.weight", lw.wk(), dim, kvDim);
+            validateMatrixShape(p + "attn_v.weight", lw.wv(), dim, kvDim);
+            validateMatrixShape(p + "attn_output.weight", lw.wo(), qDim, dim);
+            validateVectorShape(p + "attn_q_norm.weight", lw.attnQNorm(), headSize);
+            validateVectorShape(p + "attn_k_norm.weight", lw.attnKNorm(), headSize);
+            validateVectorShape(p + "ffn_norm.weight", lw.ffnNorm(), dim);
+            validateConvBaseShape(p + "ffn_conv_base", lw.ffnConvBase(), dim, convKernel);
+            validateMatrixShape(p + "ffn_conv_proj.weight", lw.ffnConvProj(), dim, convProj);
+            validateMatrixShape(p + "ffn_gate.weight", lw.w1(), dim, hidden);
+            validateMatrixShape(p + "ffn_down.weight", lw.w2(), hidden, dim);
+            validateMatrixShape(p + "ffn_up.weight", lw.w3(), dim, hidden);
+        }
+    }
+
+    private static void validateVectorShape(String name, LoadedTensor tensor, int expectedLen) {
+        Shape shape = tensor.shape();
+        if (shape.rank() != 1 || shape.dimension(0) != expectedLen) {
+            throw malformed(
+                    "tensor " + name + " expected shape [" + expectedLen + "], got " + shape);
+        }
+        validateBackingBytes(name, tensor, expectedLen);
+    }
+
+    private static void validateMatrixShape(
+            String name, LoadedTensor tensor, int expectedIn, int expectedOut) {
+        Shape shape = tensor.shape();
+        if (shape.rank() != 2
+                || shape.dimension(0) != expectedIn
+                || shape.dimension(1) != expectedOut) {
+            throw malformed(
+                    "tensor "
+                            + name
+                            + " expected shape ["
+                            + expectedIn
+                            + ", "
+                            + expectedOut
+                            + "], got "
+                            + shape);
+        }
+        validateBackingBytes(name, tensor, (long) expectedIn * expectedOut);
+    }
+
+    private static void validateConvBaseShape(
+            String name, LoadedTensor tensor, int dim, int convKernel) {
+        Shape shape = tensor.shape();
+        long expectedElements = 2L * convKernel * dim;
+        boolean ok =
+                (shape.rank() == 2
+                                && shape.dimension(0) == dim
+                                && shape.dimension(1) == 2L * convKernel)
+                        || (shape.rank() == 3
+                                && shape.dimension(0) == dim
+                                && shape.dimension(1) == convKernel
+                                && shape.dimension(2) == 2L);
+        if (!ok) {
+            throw malformed(
+                    "tensor "
+                            + name
+                            + " expected conv base shape ["
+                            + dim
+                            + ", "
+                            + convKernel
+                            + ", 2] or ["
+                            + dim
+                            + ", "
+                            + (2 * convKernel)
+                            + "], got "
+                            + shape);
+        }
+        validateBackingBytes(name, tensor, expectedElements);
+    }
+
+    private static void validateBackingBytes(
+            String name, LoadedTensor tensor, long expectedElements) {
+        long minBytes = TensorDescriptors.layoutOf(tensor.dataType()).byteSize(expectedElements);
+        if (tensor.rawSegment() != null && tensor.rawSegment().byteSize() < minBytes) {
+            throw malformed(
+                    "tensor "
+                            + name
+                            + " backing segment too small: "
+                            + tensor.rawSegment().byteSize()
+                            + " < "
+                            + minBytes);
+        }
     }
 
     /** Parses {@link DFlash2Configuration} from a raw GGUF metadata map (package-testable). */

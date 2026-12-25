@@ -19,6 +19,7 @@ package org.beehive.jitllm.inference.speculative.dflash;
 
 import java.util.Arrays;
 import java.util.random.RandomGenerator;
+import org.beehive.jitllm.inference.sampler.ToppSampler;
 
 /**
  * Lossless speculative verification (greedy exact match and Leviathan et al. stochastic rejection
@@ -162,56 +163,7 @@ public final class SpeculativeVerifier {
         }
 
         if (topP > 0.0f && topP < 1.0f) {
-            applyTopP(out, topP);
-        }
-    }
-
-    private static void applyTopP(float[] probs, float topP) {
-        int n = probs.length;
-        // Collect candidates above the ToppSampler cutoff (1 - topP) / (n - 1) to avoid O(n log n)
-        // sorting of near-zero tail tokens.
-        float cutoff = (1.0f - topP) / Math.max(1, n - 1);
-        int count = 0;
-        int[] indices = new int[Math.min(n, 256)];
-        for (int i = 0; i < n; i++) {
-            if (probs[i] >= cutoff) {
-                if (count == indices.length) {
-                    indices = Arrays.copyOf(indices, indices.length * 2);
-                }
-                indices[count++] = i;
-            }
-        }
-        if (count == 0) {
-            return;
-        }
-        // Sort surviving indices descending by probability.
-        Integer[] boxed = new Integer[count];
-        for (int i = 0; i < count; i++) {
-            boxed[i] = indices[i];
-        }
-        Arrays.sort(boxed, (a, b) -> Float.compare(probs[b], probs[a]));
-        float cum = 0.0f;
-        int keep = count;
-        for (int i = 0; i < count; i++) {
-            cum += probs[boxed[i]];
-            if (cum > topP) {
-                keep = i + 1;
-                break;
-            }
-        }
-        float[] keptVals = new float[keep];
-        float keptSum = 0.0f;
-        for (int i = 0; i < keep; i++) {
-            float v = probs[boxed[i]];
-            keptVals[i] = v;
-            keptSum += v;
-        }
-        Arrays.fill(probs, 0.0f);
-        if (keptSum > 0.0f) {
-            float inv = 1.0f / keptSum;
-            for (int i = 0; i < keep; i++) {
-                probs[boxed[i]] = keptVals[i] * inv;
-            }
+            ToppSampler.truncateInPlace(out, topP);
         }
     }
 

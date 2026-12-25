@@ -186,6 +186,7 @@ final class LegacySessionRuntime implements SessionRuntime {
     @Override
     public void reset() {
         state.latestToken = initialToken;
+        state.resetKvWriteEnd();
         // Families with recurrent state clear it here; for everyone else this does nothing.
         // Through the plan when there is one: the device copy of that state persists between
         // executions and is never re-read from the host, so a host-only clear would leave the

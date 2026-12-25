@@ -19,26 +19,50 @@ package org.beehive.jitllm.inference.speculative.dflash;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
 import java.util.SplittableRandom;
 import org.beehive.jitllm.backend.cpu.DFlash2CpuEngine;
 import org.beehive.jitllm.backend.cpu.MuseGlimmerForward;
+import org.beehive.jitllm.backend.tornado.dflash.DFlash2Workspace;
+import org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Runner;
+import org.beehive.jitllm.backend.tornado.memory.TornadoMemoryModel;
+import org.beehive.jitllm.backend.tornado.plan.BatchPrefillDecodeForwardPlan;
+import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.format.GGMLType;
+import org.beehive.jitllm.inference.CancellableTokenConsumer;
+import org.beehive.jitllm.inference.GenerationCursor;
+import org.beehive.jitllm.inference.Logits;
 import org.beehive.jitllm.inference.op.CpuOperations;
+import org.beehive.jitllm.inference.sampler.ToppSampler;
 import org.beehive.jitllm.inference.speculative.dflash.DFlash2StandardWeights.LayerWeights;
 import org.beehive.jitllm.inference.speculative.dflash.DFlash2StandardWeights.LoadedTensor;
 import org.beehive.jitllm.inference.state.MuseGlimmerState;
 import org.beehive.jitllm.inference.weights.MuseGlimmerLayerWeights;
 import org.beehive.jitllm.inference.weights.standard.MuseGlimmerStandardWeights;
+import org.beehive.jitllm.inference.weights.tornado.MuseGlimmerTornadoWeights;
 import org.beehive.jitllm.model.loader.DFlash2Loader;
 import org.beehive.jitllm.model.loader.RopeFrequencies;
 import org.beehive.jitllm.model.museglimmer.MuseGlimmerConfiguration;
+import org.beehive.jitllm.runtime.backend.BackendId;
+import org.beehive.jitllm.runtime.backend.Device;
+import org.beehive.jitllm.runtime.backend.DeviceCapabilities;
+import org.beehive.jitllm.runtime.backend.DeviceId;
+import org.beehive.jitllm.runtime.memory.KeyValueReservation;
+import org.beehive.jitllm.runtime.memory.MemoryPlan;
+import org.beehive.jitllm.runtime.memory.WeightFootprint;
+import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.runtime.tensor.Shape;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
@@ -643,5 +667,388 @@ public class DFlash2CoreTest {
                         layers,
                         invFreq);
         return new DFlash2DraftModel(c, weights);
+    }
+
+    // ── Review regression tests (P1 & P2 hardening) ─────────────────────────
+
+    @Test
+    public void allTargetProjectionsQ4KRejectsMixedQuantProjections() {
+        TornadoTensor q4 = dummyTensor(GGMLType.Q4_K);
+        TornadoTensor q6 = dummyTensor(GGMLType.Q6_K);
+        TornadoTensor f32 = dummyTensor(GGMLType.F32);
+
+        MuseGlimmerTornadoWeights pureQ4K = makeTornadoWeights(q4, q4, q4, f32);
+        assertTrue(
+                "All-Q4_K target must pass validation",
+                BatchPrefillDecodeForwardPlan.allTargetProjectionsQ4K(pureQ4K));
+
+        // Mixed quant: w2 on layer 1 is Q6_K while dataType() and wcls are Q4_K.
+        MuseGlimmerTornadoWeights mixedDown = makeTornadoWeights(q4, q6, q4, f32);
+        assertFalse(
+                "Mixed Q4_K + Q6_K down projection must be rejected",
+                BatchPrefillDecodeForwardPlan.allTargetProjectionsQ4K(mixedDown));
+
+        // Mixed quant: output gate on layer 1 is Q6_K.
+        MuseGlimmerTornadoWeights mixedGate = makeTornadoWeights(q4, q4, q6, f32);
+        assertFalse(
+                "Mixed Q4_K + Q6_K output gate must be rejected",
+                BatchPrefillDecodeForwardPlan.allTargetProjectionsQ4K(mixedGate));
+    }
+
+    @Test
+    public void gpuSupportsConfigurationsEnforcesHeadSize128AndBlockBound() {
+        MuseGlimmerConfiguration target128 =
+                new MuseGlimmerConfiguration(
+                        "Q4_K", 6656, 19968, 52, 32, 8, 128, 202048, 32768, 32768, 1e-6f, 10000.0f,
+                        2048, 4, 0.25f, 30.0f);
+        DFlash2Configuration draft128 =
+                new DFlash2Configuration(
+                        5, 6656, 19968, 32, 8, 128, 202048, 32768, 1e-6f, 500000.0f, 2048, 16, 2,
+                        16, 256, 16, new int[] {2, 14, 26, 38, 50}, 201818, 0.0f, 0.0f, 0.0f,
+                        false);
+        assertTrue(BatchPrefillDecodeForwardPlan.gpuSupportsConfigurations(draft128, target128));
+
+        // 64-wide draft head is valid on CPU but unsupported by the 128-wide GPU kernels.
+        DFlash2Configuration draft64 =
+                new DFlash2Configuration(
+                        5, 6656, 19968, 64, 16, 64, 202048, 32768, 1e-6f, 500000.0f, 2048, 16, 2,
+                        16, 256, 16, new int[] {2, 14, 26, 38, 50}, 201818, 0.0f, 0.0f, 0.0f,
+                        false);
+        draft64.validateAgainst(target128);
+        assertFalse(BatchPrefillDecodeForwardPlan.gpuSupportsConfigurations(draft64, target128));
+
+        // 64-wide target head is also rejected by the 128-wide GPU verify kernels.
+        MuseGlimmerConfiguration target64 =
+                new MuseGlimmerConfiguration(
+                        "Q4_K", 6656, 19968, 52, 64, 16, 64, 202048, 32768, 32768, 1e-6f, 10000.0f,
+                        2048, 4, 0.25f, 30.0f);
+        assertFalse(BatchPrefillDecodeForwardPlan.gpuSupportsConfigurations(draft128, target64));
+
+        // Oversized draft block (> 16) is rejected at configuration construction.
+        boolean threw = false;
+        try {
+            new DFlash2Configuration(
+                    5, 6656, 19968, 32, 8, 128, 202048, 32768, 1e-6f, 500000.0f, 2048, 32, 2, 16,
+                    256, 16, new int[] {2, 14, 26, 38, 50}, 201818, 0.0f, 0.0f, 0.0f, false);
+        } catch (IllegalArgumentException expected) {
+            threw = true;
+        }
+        assertTrue("Expected blockSize=32 to be rejected", threw);
+    }
+
+    @Test
+    public void speculativeKvWriteHighWaterMarkProtectsSlidingRewindBoundary() {
+        MuseGlimmerConfiguration cfg =
+                new MuseGlimmerConfiguration(
+                        "Q4_K", 6656, 19968, 52, 32, 8, 128, 202048, 32768, 32768, 1e-6f, 10000.0f,
+                        2048, 4, 0.25f, 30.0f);
+        int batch = 2048;
+        int ring = cfg.deviceSlidingCacheCapacity(batch, cfg.privateBlockSize());
+        // Position right at the ring retention boundary where a 16-row verify starting at pos0
+        // writes past roundUp(committed, 16):
+        // ring = 4224; for targetPosition = 2048 + 3967 = 6015, oldestNeeded = 3968,
+        // oldestNeeded + ring = 8192.
+        int targetPos = 6015;
+        int pos0 = 8191;
+        int committedEnd = pos0 + 1; // draft 0 rejected -> committed only 8192
+        int speculativeEnd = pos0 + 16; // verify actually wrote [8191 .. 8206] -> end 8207
+
+        // Without speculative tracking, 8192 looks safe even though slot 3968 was overwritten!
+        assertTrue(cfg.canRewindKeyValueCache(committedEnd, targetPos, true, batch));
+        // With speculative high-water mark tracked, unsafe rewind is correctly blocked!
+        assertFalse(cfg.canRewindKeyValueCache(speculativeEnd, targetPos, true, batch));
+
+        // Verify State monotonic tracking & reset.
+        MuseGlimmerState state =
+                MuseGlimmerState.withDeviceArrays(false, () -> new MuseGlimmerState(cfg, 1));
+        assertEquals(0, state.maxKvWriteEnd());
+        state.recordKvWriteEnd(committedEnd);
+        state.recordKvWriteEnd(speculativeEnd);
+        state.recordKvWriteEnd(100);
+        assertEquals(speculativeEnd, state.maxKvWriteEnd());
+        state.resetSequenceState();
+        assertEquals(0, state.maxKvWriteEnd());
+    }
+
+    @Test
+    public void emitBatchPreservesCursorAndCommitsAllConsumedFeaturesOnTerminalExits() {
+        // 1. Mid-batch EOS: [10, 11, 99(EOS)] -> cursor stops at 11 (last non-EOS), 3 input rows consumed.
+        int[] cursorBox = {5};
+        GenerationCursor cursor = cursorFor(cursorBox);
+        List<Integer> gen = new ArrayList<>();
+        var eosOut =
+                MuseGlimmerDFlash2Runner.emitBatchAndAdvanceCursor(
+                        new int[] {10, 11, 99, 12}, gen, 10, Set.of(99), cursor, null, false, null);
+        assertTrue(eosOut.stopped());
+        assertEquals(3, eosOut.emittedCount());
+        assertEquals(3, eosOut.consumedFeatureRows());
+        assertEquals(11, cursorBox[0]);
+        assertEquals(List.of(10, 11, 99), gen);
+
+        // 2. Budget-ending non-EOS mid-batch: [10, 11, 12] with budget=2 -> cursor advances to 11!
+        cursorBox[0] = 5;
+        gen.clear();
+        var budgetOut =
+                MuseGlimmerDFlash2Runner.emitBatchAndAdvanceCursor(
+                        new int[] {10, 11, 12}, gen, 2, Set.of(99), cursor, null, false, null);
+        assertTrue(budgetOut.stopped());
+        assertEquals(2, budgetOut.emittedCount());
+        assertEquals(2, budgetOut.consumedFeatureRows());
+        assertEquals(11, cursorBox[0]);
+        assertEquals(List.of(10, 11), gen);
+
+        // 3. Cancellation mid-batch on non-EOS token -> cursor advances to 10, 1 input row consumed.
+        cursorBox[0] = 5;
+        gen.clear();
+        CancellableTokenConsumer cancelAfterOne =
+                new CancellableTokenConsumer() {
+                    int seen;
+
+                    @Override
+                    public void accept(int value) {
+                        seen++;
+                    }
+
+                    @Override
+                    public boolean cancellationRequested() {
+                        return seen >= 1;
+                    }
+                };
+        var cancelOut =
+                MuseGlimmerDFlash2Runner.emitBatchAndAdvanceCursor(
+                        new int[] {10, 11, 12},
+                        gen,
+                        10,
+                        Set.of(99),
+                        cursor,
+                        null,
+                        false,
+                        cancelAfterOne);
+        assertTrue(cancelOut.stopped());
+        assertEquals(1, cancelOut.emittedCount());
+        assertEquals(1, cancelOut.consumedFeatureRows());
+        assertEquals(10, cursorBox[0]);
+
+        // 4. First-token EOS: [99(EOS)] -> cursor stays at anchor 5, 1 input row consumed.
+        cursorBox[0] = 5;
+        gen.clear();
+        var firstEos =
+                MuseGlimmerDFlash2Runner.emitBatchAndAdvanceCursor(
+                        new int[] {99}, gen, 10, Set.of(99), cursor, null, false, null);
+        assertTrue(firstEos.stopped());
+        assertEquals(1, firstEos.emittedCount());
+        assertEquals(1, firstEos.consumedFeatureRows());
+        assertEquals(5, cursorBox[0]);
+    }
+
+    @Test
+    public void topPNucleusMatchesToppSamplerIncludingExactTies() {
+        // Exact tie case: probs [0.5, 0.25, 0.25], topP = 0.6.
+        // Heap extraction in ToppSampler keeps IDs 0 and 2 (NOT 0 and 1); SpeculativeVerifier MUST
+        // produce the exact same support and probabilities!
+        float[] probs = {0.5f, 0.25f, 0.25f};
+        float[] logits = {
+            (float) Math.log(0.5), (float) Math.log(0.25), (float) Math.log(0.25)
+        };
+        float topP = 0.6f;
+
+        float[] verifierProbs = new float[3];
+        SpeculativeVerifier.computeTargetProbs(logits, 1.0f, topP, verifierProbs);
+
+        int[] idx = new int[3];
+        Logits view =
+                new Logits() {
+                    @Override
+                    public int size() {
+                        return probs.length;
+                    }
+
+                    @Override
+                    public float get(int i) {
+                        return probs[i];
+                    }
+
+                    @Override
+                    public void divideInPlace(int from, int to, float value) {}
+
+                    @Override
+                    public void softmaxInPlace(int from, int to) {}
+                };
+        ToppSampler.Nucleus nuc = ToppSampler.selectNucleus(view, topP, idx);
+        float[] expected = new float[3];
+        for (int i = nuc.lastIndex(); i < nuc.head(); i++) {
+            expected[idx[i]] = probs[idx[i]] / nuc.cumulativeProb();
+        }
+
+        // Support and probabilities must match ToppSampler identically (token 1 has zero prob).
+        assertArrayEquals(expected, verifierProbs, 1e-6f);
+        assertEquals(0.0f, verifierProbs[1], 0.0f);
+        assertTrue(verifierProbs[0] > 0.0f);
+        assertTrue(verifierProbs[2] > 0.0f);
+
+        // Empirical sampling parity against ToppSampler across 10k draws on the tied distribution.
+        SplittableRandom rng = new SplittableRandom(777);
+        ToppSampler sampler = new ToppSampler(3, topP, rng);
+        int[] hits = new int[3];
+        for (int s = 0; s < 10_000; s++) {
+            hits[sampler.sampleToken(view)]++;
+        }
+        assertEquals("ToppSampler must never draw token 1 outside nucleus", 0, hits[1]);
+        assertEquals(verifierProbs[0], hits[0] / 10_000.0, 0.02);
+        assertEquals(verifierProbs[2], hits[2] / 10_000.0, 0.02);
+    }
+
+    @Test
+    public void memoryModelIncludesDFlash2DeviceFootprintExcludingHostCodebooks() throws Exception {
+        MuseGlimmerConfiguration targetCfg =
+                new MuseGlimmerConfiguration(
+                        "Q4_K", 6656, 19968, 52, 32, 8, 128, 202048, 32768, 32768, 1e-6f, 10000.0f,
+                        2048, 4, 0.25f, 30.0f);
+        DFlash2Configuration draftCfg =
+                new DFlash2Configuration(
+                        5, 6656, 19968, 32, 8, 128, 202048, 32768, 1e-6f, 500000.0f, 2048, 16, 2,
+                        16, 256, 16, new int[] {2, 14, 26, 38, 50}, 201818, 0.0f, 0.0f, 0.0f,
+                        false);
+
+        long wsBytes = DFlash2Workspace.deviceWorkspaceBytes(draftCfg, targetCfg, 2048);
+        // Must include at least the 260 MiB prefillFeatures buffer + 40 MiB draft KV cache.
+        long prefillFeatBytes = 2048L * draftCfg.encoderInputDim() * Float.BYTES;
+        long draftKvBytes = 2L * 5 * draftCfg.draftKvCapacity() * draftCfg.kvDim() * Short.BYTES;
+        assertTrue(
+                "Workspace bytes (" + wsBytes + ") must exceed prefillFeatures + draftKv",
+                wsBytes > prefillFeatBytes + draftKvBytes);
+
+        WeightFootprint baseWeights = new WeightFootprint(14_000_000_000L, 416, 1_600_000_000L, 4);
+        ExecutionPolicy policy =
+                ExecutionPolicy.builder()
+                        .phaseStrategy(ExecutionPolicy.PhaseStrategy.PREFILL_DECODE)
+                        .prefillBatchSize(2048)
+                        .build();
+        Device hipDevice =
+                new Device() {
+                    @Override
+                    public DeviceId id() {
+                        return DeviceId.of(BackendId.of("hip"), "0");
+                    }
+
+                    @Override
+                    public DeviceCapabilities capabilities() {
+                        return DeviceCapabilities.NONE;
+                    }
+
+                    @Override
+                    public String displayName() {
+                        return "Radeon AI PRO R9700";
+                    }
+                };
+        KeyValueReservation kv = KeyValueReservation.singlePrivate(true);
+
+        long fakeDraftWeights = 1_670_000_000L;
+        MemoryPlan withoutDFlash =
+                TornadoMemoryModel.predict(
+                        baseWeights,
+                        targetCfg,
+                        policy,
+                        hipDevice,
+                        28L * 1024 * 1024 * 1024,
+                        kv,
+                        Optional.empty(),
+                        0L,
+                        false);
+        MemoryPlan withDFlash =
+                TornadoMemoryModel.predict(
+                        baseWeights,
+                        targetCfg,
+                        policy,
+                        hipDevice,
+                        28L * 1024 * 1024 * 1024,
+                        kv,
+                        Optional.empty(),
+                        0L,
+                        false,
+                        fakeDraftWeights,
+                        wsBytes);
+        assertEquals(
+                fakeDraftWeights + wsBytes,
+                withDFlash.predictedBudgetBytes() - withoutDFlash.predictedBudgetBytes());
+
+        // When the real DFlash2 GGUF is cached locally, verify host-only selector codebooks (~206
+        // MB) are excluded from describeDeviceFootprint().
+        Path realDraft =
+                Path.of(
+                        System.getProperty("user.home"),
+                        ".cache/jitllm/models/meta-models/Muse-Glimmer-1.5-30B-GGUF/"
+                                + "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+        if (Files.isRegularFile(realDraft)) {
+            long fileSize = Files.size(realDraft);
+            DFlash2Loader.DeviceFootprint fp = DFlash2Loader.describeDeviceFootprint(realDraft);
+            // Selector codebooks are 2 * 202048 * 256 * 2 bytes = ~206.9 MB (excluded from device).
+            long expectedExcluded = 2L * 202048L * 256L * Short.BYTES;
+            assertTrue(
+                    "Device weights must exclude ~206 MB host-only selector codebooks",
+                    fp.deviceWeightBytes() < fileSize - expectedExcluded + 16L * 1024 * 1024);
+            assertTrue("Device weights must exceed 1.5 GB", fp.deviceWeightBytes() > 1_500_000_000L);
+        }
+    }
+
+    private static GenerationCursor cursorFor(int[] box) {
+        return new GenerationCursor() {
+            @Override
+            public int seed() {
+                return box[0];
+            }
+
+            @Override
+            public void advance(int token) {
+                box[0] = token;
+            }
+        };
+    }
+
+    private static TornadoTensor dummyTensor(GGMLType ggmlType) {
+        return new TornadoTensor(Shape.of(256, 256)) {
+            @Override
+            public GGMLType type() {
+                return ggmlType;
+            }
+
+            @Override
+            public Object deviceArray() {
+                return null;
+            }
+        };
+    }
+
+    private static MuseGlimmerTornadoWeights makeTornadoWeights(
+            TornadoTensor mainType,
+            TornadoTensor layer1DownType,
+            TornadoTensor layer1GateType,
+            TornadoTensor normType) {
+        TornadoTensor[] norms = {normType, normType};
+        TornadoTensor[] q = {mainType, mainType};
+        TornadoTensor[] k = {mainType, mainType};
+        TornadoTensor[] v = {mainType, mainType};
+        TornadoTensor[] o = {mainType, mainType};
+        TornadoTensor[] w1 = {mainType, mainType};
+        TornadoTensor[] w2 = {mainType, layer1DownType};
+        TornadoTensor[] w3 = {mainType, mainType};
+        TornadoTensor[] gate = {mainType, layer1GateType};
+        return new MuseGlimmerTornadoWeights(
+                mainType,
+                norms,
+                q,
+                k,
+                v,
+                o,
+                norms,
+                w1,
+                w2,
+                w3,
+                new MuseGlimmerLayerWeights<>(gate, norms, norms, norms, norms),
+                normType,
+                normType,
+                normType,
+                mainType,
+                mainType.dataType());
     }
 }

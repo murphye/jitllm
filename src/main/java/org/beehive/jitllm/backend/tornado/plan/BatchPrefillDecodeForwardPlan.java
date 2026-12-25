@@ -24,8 +24,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.beehive.jitllm.backend.tornado.dflash.DFlash2BatchQ4KKernels;
 import org.beehive.jitllm.backend.tornado.dflash.DFlash2Workspace;
 import org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Graphs;
+import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.kernels.RecurrentStateKernels;
 import org.beehive.jitllm.backend.tornado.layers.AbstractLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.ActivationTaskGraph;
@@ -287,13 +289,16 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
         if (!(museGlimmer.weights() instanceof MuseGlimmerTornadoWeights targetWeights)) {
             return false;
         }
-        if (targetWeights.dataType() != DataType.Q4_K
-                || targetWeights.wclsByteArray.dataType() != DataType.Q4_K) {
+        if (!allTargetProjectionsQ4K(targetWeights)) {
             LOGGER.log(
                     System.Logger.Level.WARNING,
-                    "DFlash2 experimental GPU path requires Q4_K Muse Glimmer target weights (got {0} / lm_head {1}); disabling DFlash2",
+                    "DFlash2 experimental GPU path requires all Muse Glimmer target projections"
+                            + " and lm_head to be Q4_K (got base={0}, lm_head={1}); disabling"
+                            + " DFlash2",
                     targetWeights.dataType(),
-                    targetWeights.wclsByteArray.dataType());
+                    targetWeights.wclsByteArray != null
+                            ? targetWeights.wclsByteArray.dataType()
+                            : null);
             return false;
         }
         if (!PackedActivationTasks.enabled() && !PrefillFragments.enabled()) {
@@ -306,6 +311,17 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
             DFlash2DraftModel draft = DFlash2Loader.load(Path.of(pathStr), true);
             MuseGlimmerConfiguration targetCfg = museGlimmer.configuration();
             draft.configuration().validateAgainst(targetCfg);
+            if (!gpuSupportsConfigurations(draft.configuration(), targetCfg)) {
+                LOGGER.log(
+                        System.Logger.Level.WARNING,
+                        "DFlash2 experimental GPU kernels require headSize=128 (target={0},"
+                                + " draft={1}) and blockSize<={2} (draft={3}); disabling DFlash2",
+                        targetCfg.headSize(),
+                        draft.configuration().headSize(),
+                        DFlash2BatchQ4KKernels.MAX_BATCH,
+                        draft.configuration().blockSize());
+                return false;
+            }
             workspace.dflash2 = new DFlash2Workspace(draft, targetCfg, batchSize);
             LOGGER.log(
                     System.Logger.Level.INFO,
@@ -316,6 +332,45 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to load DFlash2 drafter from " + pathStr, e);
         }
+    }
+
+    /**
+     * Checks that every target projection tensor (all QKV/O/FFN/gate layers plus {@code wcls}) is
+     * stored as {@code Q4_K}, preventing mixed-quant target models from being decoded as Q4_K by
+     * DFlash2 verify kernels.
+     */
+    public static boolean allTargetProjectionsQ4K(MuseGlimmerTornadoWeights targetWeights) {
+        if (targetWeights == null
+                || targetWeights.wclsByteArray == null
+                || targetWeights.wclsByteArray.dataType() != DataType.Q4_K) {
+            return false;
+        }
+        List<TornadoTensor[]> roles = targetWeights.projections();
+        if (roles.isEmpty()) {
+            return false;
+        }
+        for (TornadoTensor[] role : roles) {
+            if (role == null || role.length == 0) {
+                return false;
+            }
+            for (TornadoTensor tensor : role) {
+                if (tensor == null || tensor.dataType() != DataType.Q4_K) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Checks GPU kernel dimension invariants not imposed on the general CPU reference engine: GPU
+     * rotation/attention kernels are specialized for 128-wide heads and {@code blockSize <= 16}.
+     */
+    public static boolean gpuSupportsConfigurations(
+            DFlash2Configuration draftCfg, MuseGlimmerConfiguration targetCfg) {
+        return draftCfg.headSize() == 128
+                && targetCfg.headSize() == 128
+                && draftCfg.blockSize() <= DFlash2BatchQ4KKernels.MAX_BATCH;
     }
 
     /** The recurrent state the family keeps on the device, in the order the reset clears it. */

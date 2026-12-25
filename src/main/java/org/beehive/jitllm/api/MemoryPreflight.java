@@ -18,14 +18,20 @@
 package org.beehive.jitllm.api;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
+import org.beehive.jitllm.backend.tornado.dflash.DFlash2Workspace;
 import org.beehive.jitllm.backend.tornado.memory.TornadoMemoryModel;
+import org.beehive.jitllm.backend.tornado.plan.BatchPrefillDecodeForwardPlan;
 import org.beehive.jitllm.backend.tornado.plan.TornadoPlanRegistry;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
+import org.beehive.jitllm.inference.speculative.dflash.DFlash2Configuration;
 import org.beehive.jitllm.model.Configuration;
+import org.beehive.jitllm.model.loader.DFlash2Loader;
 import org.beehive.jitllm.model.loader.ModelLoader;
+import org.beehive.jitllm.model.museglimmer.MuseGlimmerConfiguration;
 import org.beehive.jitllm.runtime.memory.BufferClass;
 import org.beehive.jitllm.runtime.memory.ContextFit;
 import org.beehive.jitllm.runtime.memory.KeyValueAddressing;
@@ -201,6 +207,7 @@ final class MemoryPreflight {
         // Only lowered sessions over an attached shared pool share one compiled plan; pooled KV
         // with lowering off still builds an independent legacy plan per open session.
         boolean sharedPlan = kv.pooled() && lowerable;
+        long[] dflashBytes = dflash2DeviceBytes(model, modelFile, policy);
         return TornadoMemoryModel.predict(
                 weights,
                 config,
@@ -212,7 +219,46 @@ final class MemoryPreflight {
                         ? workspace(model, weightType, options, policy)
                         : java.util.Optional.empty(),
                 prepackScratchBytes(modelFile, model.architecture(), policy),
-                sharedPlan);
+                sharedPlan,
+                dflashBytes[0],
+                dflashBytes[1]);
+    }
+
+    /**
+     * Metadata-only {@code [deviceWeightBytes, deviceWorkspaceBytes]} for an enabled experimental
+     * Muse Glimmer DFlash2 drafter (excluding host-only selector codebooks), or {@code [0, 0]}
+     * when DFlash2 is disabled or ineligible for this plan.
+     */
+    private static long[] dflash2DeviceBytes(
+            ModelLoader.Description model, Path modelFile, ExecutionPolicy policy)
+            throws IOException {
+        String pathStr = System.getProperty(DFlash2Configuration.MODEL_PROPERTY);
+        if (pathStr == null
+                || pathStr.isBlank()
+                || policy.prefillBatchSize() <= 1
+                || !(model.configuration() instanceof MuseGlimmerConfiguration targetCfg)) {
+            return new long[] {0L, 0L};
+        }
+        Path dflashPath = Path.of(pathStr);
+        if (!Files.isRegularFile(dflashPath)) {
+            return new long[] {0L, 0L};
+        }
+        if (!ModelLoader.allProjectionsHaveType(modelFile, DataType.Q4_K)) {
+            return new long[] {0L, 0L};
+        }
+        DFlash2Loader.DeviceFootprint footprint = DFlash2Loader.describeDeviceFootprint(dflashPath);
+        DFlash2Configuration draftCfg = footprint.configuration();
+        try {
+            draftCfg.validateAgainst(targetCfg);
+        } catch (RuntimeException incompatible) {
+            return new long[] {0L, 0L};
+        }
+        if (!BatchPrefillDecodeForwardPlan.gpuSupportsConfigurations(draftCfg, targetCfg)) {
+            return new long[] {0L, 0L};
+        }
+        long workspaceBytes =
+                DFlash2Workspace.deviceWorkspaceBytes(draftCfg, targetCfg, policy.prefillBatchSize());
+        return new long[] {footprint.deviceWeightBytes(), workspaceBytes};
     }
 
     /**

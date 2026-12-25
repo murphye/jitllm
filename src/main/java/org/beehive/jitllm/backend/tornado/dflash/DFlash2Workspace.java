@@ -208,4 +208,89 @@ public final class DFlash2Workspace {
         this.draftValidFrom = 0;
         this.draftInjectedUpTo = 0;
     }
+
+    /**
+     * Exact device byte footprint of all per-plan DFlash2 KV cache, feature capture, verification,
+     * and drafting workspace buffers (excluding the drafter's weights, which are accounted for
+     * separately by {@code DFlash2Loader.describeDeviceFootprint}).
+     */
+    public static long deviceWorkspaceBytes(
+            DFlash2Configuration cfg,
+            MuseGlimmerConfiguration targetCfg,
+            int prefillBatchSize) {
+        long maxBlock = cfg.blockSize();
+        long maxDraft = cfg.maxDraftTokens();
+        long kvCap = cfg.draftKvCapacity();
+        long captureRows = Math.max(1, prefillBatchSize);
+
+        long dim = targetCfg.dim();
+        long qDim = targetCfg.queryDim();
+        long kvDim = targetCfg.kvDim();
+        long hidden = targetCfg.hiddenDim();
+        long vocab = targetCfg.vocabularySize();
+        long encIn = cfg.encoderInputDim();
+
+        long dQDim = cfg.qDim();
+        long dKvDim = cfg.kvDim();
+        long dHidden = cfg.hiddenDim();
+        long topK = cfg.selectorTopK();
+
+        long bytes = 0L;
+        // Prefill feature capture buffer: [prefillBatchSize, encIn] FP32.
+        bytes += captureRows * encIn * Float.BYTES;
+
+        // Target verify buffers.
+        long verifyAttSplit =
+                maxBlock
+                        * targetCfg.numberOfHeads()
+                        * DFlash2Kernels.VERIFY_SPLITS
+                        * (targetCfg.headSize() + 2L);
+        bytes += 4L * Integer.BYTES; // verifyInfo
+        bytes +=
+                (maxBlock * (dim * 3L + qDim * 3L + kvDim * 2L + hidden + encIn + vocab)
+                                + verifyAttSplit)
+                        * Float.BYTES;
+        bytes += maxBlock * Integer.BYTES; // verifyArgmax
+
+        // Verify activation staging (conservative max of FP16-fragment vs DP4A-Q8 staging).
+        long verifyFragAct = (maxBlock * Math.max(dim, qDim) + maxBlock * hidden) * Short.BYTES;
+        long maxVerifyActWidth = Math.max(dim, Math.max(qDim, hidden));
+        long verifyDp4aAct =
+                maxBlock * dim * Float.BYTES
+                        + maxBlock * (maxVerifyActWidth / 4L) * Integer.BYTES
+                        + maxBlock * (maxVerifyActWidth / 32L) * (Float.BYTES + Integer.BYTES);
+        bytes += Math.max(verifyFragAct, verifyDp4aAct);
+
+        // Draft KV injection + sliding ring KV caches.
+        long maxInjectWidth = Math.max(encIn, dim);
+        bytes += 4L * Integer.BYTES; // injectInfo
+        bytes += maxBlock * dim * Float.BYTES; // draftEncOut
+        long injectFragAct = maxBlock * maxInjectWidth * Short.BYTES;
+        long injectDp4aAct =
+                maxBlock * (maxInjectWidth / 4L) * Integer.BYTES
+                        + maxBlock * (maxInjectWidth / 32L) * (Float.BYTES + Integer.BYTES);
+        bytes += Math.max(injectFragAct, injectDp4aAct);
+        bytes += 2L * cfg.blockCount() * kvCap * dKvDim * Short.BYTES; // draft K + V caches
+
+        // Draft block diffusion + 2-stage top-k + selector gate buffers.
+        bytes += 8L * Integer.BYTES; // draftInfo + draftLogitInfo
+        bytes +=
+                maxBlock
+                        * (dim * 4L
+                                + cfg.convProjectedDim()
+                                + dQDim * 2L
+                                + dKvDim * 2L
+                                + dHidden
+                                + cfg.selectorRank())
+                        * Float.BYTES;
+        bytes += maxDraft * (DFlash2Kernels.TOPK_TILES + 1L) * topK * (Float.BYTES + Integer.BYTES);
+        long draftFragAct = (maxBlock * Math.max(dim, dQDim) + maxBlock * dHidden) * Short.BYTES;
+        long maxDraftActWidth = Math.max(dim, Math.max(dQDim, dHidden));
+        long draftDp4aAct =
+                maxBlock * (maxDraftActWidth / 4L) * Integer.BYTES
+                        + maxBlock * (maxDraftActWidth / 32L) * (Float.BYTES + Integer.BYTES);
+        bytes += Math.max(draftFragAct, draftDp4aAct);
+
+        return bytes;
+    }
 }

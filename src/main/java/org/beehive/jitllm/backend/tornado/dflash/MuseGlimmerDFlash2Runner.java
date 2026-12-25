@@ -63,7 +63,20 @@ public final class MuseGlimmerDFlash2Runner {
 
     private static final boolean IGNORE_EOS = Boolean.getBoolean("jitllm.bench.ignoreEos");
 
+    /** Snapshot of the most recent DFlash2 generation's stats (for diagnostics and tests). */
+    private static volatile DFlash2Stats lastStats;
+
     private MuseGlimmerDFlash2Runner() {}
+
+    /** Returns the stats recorded by the most recent DFlash2 generation, or {@code null}. */
+    public static DFlash2Stats lastStats() {
+        return lastStats;
+    }
+
+    /** Clears {@link #lastStats()} prior to a fresh test invocation. */
+    public static void clearLastStats() {
+        lastStats = null;
+    }
 
     /**
      * Whether {@code sampler} is supported for exact lossless DFlash2 verification (greedy argmax
@@ -113,7 +126,11 @@ public final class MuseGlimmerDFlash2Runner {
         int pos = startPosition;
 
         // Reconcile draft KV ring state with startPosition (fresh turn, continuation, or rewind).
+        if (startPosition <= 0) {
+            state.resetKvWriteEnd();
+        }
         reconcileDraftKvWindow(dflash, startPosition);
+        lastStats = null;
 
         FloatTensor embTable = wrapEmbeddingTensor(targetWeights);
         ensureMaskEmbedding(dflash, embTable, targetCfg.dim());
@@ -202,6 +219,7 @@ public final class MuseGlimmerDFlash2Runner {
             TornadoExecutionResult verifyRes =
                     runTargetVerify(
                             plan, graphs, dflash, embTable, singleTok, 1, pos, state.kvSlot, dim);
+            state.recordKvWriteEnd(pos + 1);
             int firstGenerated;
             if (greedy) {
                 firstGenerated = dflash.verifyArgmax.get(0);
@@ -213,22 +231,23 @@ public final class MuseGlimmerDFlash2Runner {
             }
 
             emitToken(firstGenerated, generatedTokens, model, echo, onTokenGenerated);
+            if (!isStopToken(firstGenerated, stopTokens)) {
+                cursor.advance(firstGenerated);
+            }
+            // The verify row at pos consumed the last prompt token regardless of whether the
+            // emitted token stops generation; commit it so multi-turn continuations retain draft
+            // KV history without a gap.
+            runInjectVerify(plan, graphs, dflash, pos, 1);
+            dflash.draftInjectedUpTo = pos + 1;
             if (!shouldStop(
                     firstGenerated,
                     generatedTokens.size(),
                     generatedTokenBudget,
                     stopTokens,
                     onTokenGenerated)) {
-                // Inject the last prompt position's target features into draft KV cache.
-                runInjectVerify(plan, graphs, dflash, pos, 1);
-                dflash.draftInjectedUpTo = pos + 1;
                 currentToken = firstGenerated;
-                cursor.advance(currentToken);
                 pos++;
             } else {
-                if (isCancelled(onTokenGenerated)) {
-                    cursor.advance(firstGenerated);
-                }
                 finishMetrics(promptSize, startNanos, decodeStartNanos, generatedTokens.size(), stats);
                 return generatedTokens;
             }
@@ -264,6 +283,7 @@ public final class MuseGlimmerDFlash2Runner {
                                 pos,
                                 state.kvSlot,
                                 dim);
+                state.recordKvWriteEnd(pos + 1);
                 int nextToken;
                 if (greedy) {
                     nextToken = dflash.verifyArgmax.get(0);
@@ -274,9 +294,11 @@ public final class MuseGlimmerDFlash2Runner {
                     nextToken = sampleCategorical(probs, rng);
                 }
                 emitToken(nextToken, generatedTokens, model, echo, onTokenGenerated);
-                if (isCancelled(onTokenGenerated)) {
+                if (!isStopToken(nextToken, stopTokens)) {
                     cursor.advance(nextToken);
                 }
+                runInjectVerify(plan, graphs, dflash, pos, 1);
+                dflash.draftInjectedUpTo = pos + 1;
                 break;
             }
 
@@ -315,6 +337,9 @@ public final class MuseGlimmerDFlash2Runner {
                             pos,
                             state.kvSlot,
                             dim);
+            // Record the full speculative lookahead written to the target sliding KV ring so
+            // rewind eligibility accounts for positions written even when drafts are rejected.
+            state.recordKvWriteEnd(pos + verifyLen);
             long t2 = System.nanoTime();
 
             // (c) Lossless verification (greedy GPU argmax or exact Leviathan rejection sampling).
@@ -331,44 +356,34 @@ public final class MuseGlimmerDFlash2Runner {
                                 proposal, logitsRows, temperature, topP, rng);
             }
 
-            // (d) Emit accepted tokens sequentially, stopping cleanly on EOS/budget/cancel.
+            // (d) Emit accepted tokens sequentially, advancing cursor for every non-EOS token.
             int[] emittedBatch = vr.emittedTokens();
-            boolean stopped = false;
-            int actualEmitted = 0;
-            for (int tok : emittedBatch) {
-                emitToken(tok, generatedTokens, model, echo, onTokenGenerated);
-                actualEmitted++;
-                if (shouldStop(
-                        tok,
-                        generatedTokens.size(),
-                        generatedTokenBudget,
-                        stopTokens,
-                        onTokenGenerated)) {
-                    if (isCancelled(onTokenGenerated)) {
-                        cursor.advance(tok);
-                    }
-                    stopped = true;
-                    break;
-                }
-            }
+            BatchEmitOutcome outcome =
+                    emitBatchAndAdvanceCursor(
+                            emittedBatch,
+                            generatedTokens,
+                            generatedTokenBudget,
+                            stopTokens,
+                            cursor,
+                            model,
+                            echo,
+                            onTokenGenerated);
+            boolean stopped = outcome.stopped();
+            int actualEmitted = outcome.emittedCount();
 
-            // (e) Inject accepted target features into draft KV cache and advance pos/anchor.
+            // (e) Inject all consumed target features into draft KV cache and advance pos/anchor.
+            // Each emitted token (including a terminal EOS/budget/cancelled token) was produced by
+            // one verify input row at [pos .. pos + actualEmitted - 1]; the final output token
+            // itself has not been fed yet.
             long t3 = System.nanoTime();
+            int consumedRows = stopped ? outcome.consumedFeatureRows() : vr.acceptedPositions();
+            if (consumedRows > 0) {
+                runInjectVerify(plan, graphs, dflash, pos, consumedRows);
+                dflash.draftInjectedUpTo = pos + consumedRows;
+            }
             if (!stopped) {
-                int acceptedPositions = vr.acceptedPositions();
-                runInjectVerify(plan, graphs, dflash, pos, acceptedPositions);
-                dflash.draftInjectedUpTo = pos + acceptedPositions;
-                pos += acceptedPositions;
+                pos += consumedRows;
                 currentToken = emittedBatch[emittedBatch.length - 1];
-                cursor.advance(currentToken);
-            } else {
-                // Stopped on a terminal token inside the batch: record injected positions up to
-                // the token before the stop token so multi-turn continuations stay consistent.
-                int committedBeforeStop = actualEmitted - 1;
-                if (committedBeforeStop > 0) {
-                    runInjectVerify(plan, graphs, dflash, pos, committedBeforeStop);
-                    dflash.draftInjectedUpTo = pos + committedBeforeStop;
-                }
             }
             long t4 = System.nanoTime();
 
@@ -501,7 +516,10 @@ public final class MuseGlimmerDFlash2Runner {
         dflash.injectInfo.set(1, nRows);
         dflash.injectInfo.set(2, 0);
         dflash.injectInfo.set(3, 0);
-        plan.executeDFlash2Graph(graphs.injectVerifyIdx());
+        TornadoExecutionResult res = plan.executeDFlash2Graph(graphs.injectVerifyIdx());
+        // Synchronize before returning so subsequent turns or slices cannot overwrite injectInfo
+        // while an asynchronous HIP graph replay is still reading it.
+        res.transferToHost(new DataRange(dflash.draftKeyCache).withSize(1));
     }
 
     private static void injectFromPrefill(
@@ -512,13 +530,22 @@ public final class MuseGlimmerDFlash2Runner {
             int startRow,
             int count) {
         int step = dflash.maxBlock;
+        TornadoExecutionResult lastInject = null;
         for (int off = 0; off < count; off += step) {
+            if (lastInject != null) {
+                // Wait for the previous slice to consume injectInfo before overwriting it on
+                // asynchronous HIP graph replay (same barrier pattern as awaitBatchPrefill).
+                lastInject.transferToHost(new DataRange(dflash.draftKeyCache).withSize(1));
+            }
             int n = Math.min(step, count - off);
             dflash.injectInfo.set(0, startPos + off);
             dflash.injectInfo.set(1, n);
             dflash.injectInfo.set(2, 0);
             dflash.injectInfo.set(3, startRow + off);
-            plan.executeDFlash2Graph(graphs.injectPrefillIdx());
+            lastInject = plan.executeDFlash2Graph(graphs.injectPrefillIdx());
+        }
+        if (lastInject != null) {
+            lastInject.transferToHost(new DataRange(dflash.draftKeyCache).withSize(1));
         }
     }
 
@@ -649,6 +676,45 @@ public final class MuseGlimmerDFlash2Runner {
         };
     }
 
+    /** Result of emitting a verified batch of tokens and updating the continuation cursor. */
+    public record BatchEmitOutcome(int emittedCount, boolean stopped, int consumedFeatureRows) {}
+
+    /**
+     * Emits tokens from {@code emittedBatch} until either the batch finishes or a terminal
+     * condition (EOS, token budget, or cancellation) triggers. Advances {@code cursor} for every
+     * non-EOS emitted token and reports all consumed verification input rows ({@code emittedCount})
+     * so draft KV injection leaves no gap on multi-turn continuation.
+     */
+    public static BatchEmitOutcome emitBatchAndAdvanceCursor(
+            int[] emittedBatch,
+            List<Integer> generatedTokens,
+            int generatedTokenBudget,
+            Set<Integer> stopTokens,
+            GenerationCursor cursor,
+            MuseGlimmer model,
+            boolean echo,
+            IntConsumer onTokenGenerated) {
+        int actualEmitted = 0;
+        boolean stopped = false;
+        for (int tok : emittedBatch) {
+            emitToken(tok, generatedTokens, model, echo, onTokenGenerated);
+            actualEmitted++;
+            if (!isStopToken(tok, stopTokens)) {
+                cursor.advance(tok);
+            }
+            if (shouldStop(
+                    tok,
+                    generatedTokens.size(),
+                    generatedTokenBudget,
+                    stopTokens,
+                    onTokenGenerated)) {
+                stopped = true;
+                break;
+            }
+        }
+        return new BatchEmitOutcome(actualEmitted, stopped, actualEmitted);
+    }
+
     private static void emitToken(
             int token,
             List<Integer> generatedTokens,
@@ -666,6 +732,10 @@ public final class MuseGlimmerDFlash2Runner {
         }
     }
 
+    private static boolean isStopToken(int token, Set<Integer> stopTokens) {
+        return !IGNORE_EOS && stopTokens.contains(token);
+    }
+
     private static boolean shouldStop(
             int token,
             int generatedCount,
@@ -673,7 +743,7 @@ public final class MuseGlimmerDFlash2Runner {
             Set<Integer> stopTokens,
             IntConsumer onTokenGenerated) {
         return generatedCount >= generatedTokenBudget
-                || (!IGNORE_EOS && stopTokens.contains(token))
+                || isStopToken(token, stopTokens)
                 || isCancelled(onTokenGenerated);
     }
 
@@ -712,6 +782,7 @@ public final class MuseGlimmerDFlash2Runner {
                 endNanos - decodeStartNanos,
                 endNanos - startNanos);
         RunMetrics.setHasPrefillPhase(true);
+        lastStats = stats;
         if (stats.rounds() > 0 && Boolean.getBoolean(DFlash2Configuration.STATS_PROPERTY)) {
             LOGGER.log(System.Logger.Level.INFO, stats.summary());
         }

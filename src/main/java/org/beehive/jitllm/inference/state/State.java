@@ -623,7 +623,32 @@ public abstract class State {
      * a reused session would condition the new sequence on the old one — fluent output, silently
      * wrong. Such a family overrides this.
      */
-    public void resetSequenceState() {}
+    /**
+     * Highest exclusive sequence position written into the target key/value cache by speculative
+     * verification (which may exceed committed token count when drafts are rejected).
+     */
+    private int maxKvWriteEnd;
+
+    /** Highest exclusive KV position written during execution, including speculative lookahead. */
+    public int maxKvWriteEnd() {
+        return maxKvWriteEnd;
+    }
+
+    /** Records an exclusive KV write upper bound (monotonic until reset). */
+    public void recordKvWriteEnd(int endExclusive) {
+        if (endExclusive > maxKvWriteEnd) {
+            maxKvWriteEnd = endExclusive;
+        }
+    }
+
+    /** Clears the speculative KV write upper bound on sequence reset. */
+    public void resetKvWriteEnd() {
+        maxKvWriteEnd = 0;
+    }
+
+    public void resetSequenceState() {
+        resetKvWriteEnd();
+    }
 
     /**
      * The device buffers that hold this family's recurrent state, if it keeps any.

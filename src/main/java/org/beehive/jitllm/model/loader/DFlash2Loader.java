@@ -25,6 +25,7 @@ import java.util.Map;
 import org.beehive.jitllm.format.DataTypeMapping;
 import org.beehive.jitllm.format.GGMLTensorEntry;
 import org.beehive.jitllm.format.GGUF;
+import org.beehive.jitllm.format.TensorDescriptors;
 import org.beehive.jitllm.inference.speculative.dflash.DFlash2Configuration;
 import org.beehive.jitllm.inference.speculative.dflash.DFlash2DraftModel;
 import org.beehive.jitllm.inference.speculative.dflash.DFlash2StandardWeights;
@@ -61,10 +62,45 @@ public final class DFlash2Loader {
 
     private DFlash2Loader() {}
 
+    /**
+     * Metadata-only device weight footprint of a DFlash2 GGUF (excluding host-only selector
+     * codebooks).
+     */
+    public record DeviceFootprint(DFlash2Configuration configuration, long deviceWeightBytes) {}
+
     /** Parses only the GGUF metadata into a {@link DFlash2Configuration}. */
     public static DFlash2Configuration loadConfiguration(Path ggufPath) throws IOException {
         GGUF gguf = GGUF.loadGGUFMetadata(ggufPath);
         return parseConfiguration(gguf.getMetadata());
+    }
+
+    /**
+     * Computes the device-resident weight byte footprint of {@code ggufPath} from GGUF headers
+     * alone (without mapping tensor data), excluding the host-only {@code selector_predecessor} and
+     * {@code selector_successor} codebooks.
+     */
+    public static DeviceFootprint describeDeviceFootprint(Path ggufPath) throws IOException {
+        GGUF gguf = GGUF.loadGGUFMetadata(ggufPath);
+        DFlash2Configuration config = parseConfiguration(gguf.getMetadata());
+        long bytes = 0L;
+        for (GGUF.GGUFTensorInfo info : gguf.getTensorInfos().values()) {
+            String name = info.name();
+            if ("selector_predecessor.weight".equals(name)
+                    || "selector_successor.weight".equals(name)) {
+                continue; // kept on host for CPU top-k selector walk
+            }
+            long elements = 1L;
+            for (int d : info.dimensions()) {
+                elements *= d;
+            }
+            DataType dt = DataTypeMapping.sourceType(info.ggmlType());
+            // DFlash2TornadoWeights converts BF16 projections to FP16 (same 2 bytes/element).
+            DataType deviceType = dt == DataType.BF16 ? DataType.F16 : dt;
+            bytes += TensorDescriptors.layoutOf(deviceType).byteSize(elements);
+        }
+        // Precomputed RoPE inverse frequencies uploaded alongside layer weights.
+        bytes += (long) (config.headSize() / 2) * Float.BYTES;
+        return new DeviceFootprint(config, bytes);
     }
 
     /**

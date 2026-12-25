@@ -290,6 +290,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
      */
     @Override
     public void resetSequenceState() {
+        state.resetKvWriteEnd();
         if (state.workspace.dflash2 != null) {
             state.workspace.dflash2.resetKvTracking();
         }

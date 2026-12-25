@@ -226,6 +226,53 @@ public final class ModelLoader {
     }
 
     /**
+     * Metadata-only check that every projection tensor (per-layer attention/FFN weights and {@code
+     * output.weight}, or tied {@code token_embd.weight}) in {@code ggufPath} uses {@code expected}.
+     */
+    public static boolean allProjectionsHaveType(Path ggufPath, DataType expected)
+            throws IOException {
+        GGUF gguf = GGUF.loadGGUFMetadata(ggufPath);
+        boolean sawOutput = false;
+        boolean sawLayerProj = false;
+        GGUF.GGUFTensorInfo embd = null;
+        for (GGUF.GGUFTensorInfo info : gguf.getTensorInfos().values()) {
+            String name = info.name();
+            if ("token_embd.weight".equals(name)) {
+                embd = info;
+                continue;
+            }
+            if ("output.weight".equals(name)) {
+                sawOutput = true;
+                if (DataTypeMapping.sourceType(info.ggmlType()) != expected) {
+                    return false;
+                }
+                continue;
+            }
+            if (name.startsWith("blk.")
+                    && (name.endsWith(".attn_q.weight")
+                            || name.endsWith(".attn_k.weight")
+                            || name.endsWith(".attn_v.weight")
+                            || name.endsWith(".attn_output.weight")
+                            || name.endsWith(".attn_output_gate.weight")
+                            || name.endsWith(".ffn_gate.weight")
+                            || name.endsWith(".ffn_down.weight")
+                            || name.endsWith(".ffn_up.weight"))) {
+                sawLayerProj = true;
+                if (DataTypeMapping.sourceType(info.ggmlType()) != expected) {
+                    return false;
+                }
+            }
+        }
+        if (!sawLayerProj) {
+            return false;
+        }
+        if (!sawOutput && (embd == null || DataTypeMapping.sourceType(embd.ggmlType()) != expected)) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
      * The bytes of the largest per-layer projection a plan would prepack, given the representations
      * it prepacks: a two-dimensional {@code blk.*} tensor of one of {@code prepacked} whose shape
      * fits ({@link WeightPrepacking#fits}). Zero when there is none.

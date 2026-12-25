@@ -64,9 +64,17 @@ public final class ToppSampler implements Sampler {
         }
     }
 
-    /** Top-p sampling. */
-    @Override
-    public int sampleToken(Logits logits) {
+    /**
+     * Retained nucleus slice inside the scratch {@code indices} array: the surviving token IDs occupy
+     * {@code indices[lastIndex .. head - 1]} in descending heap-extraction order.
+     */
+    public record Nucleus(int head, int lastIndex, float cumulativeProb) {}
+
+    /**
+     * Selects the top-p nucleus from {@code logits} into {@code indices}, matching the exact cutoff
+     * filter and max-heap extraction used by {@link #sampleToken(Logits)}.
+     */
+    public static Nucleus selectNucleus(Logits logits, float topp, int[] indices) {
         Comparator<Integer> comparator = (a, b) -> Float.compare(logits.get(b), logits.get(a));
 
         int n = logits.size();
@@ -74,33 +82,28 @@ public final class ToppSampler implements Sampler {
         int tail = n - 1;
         // values smaller than (1 - topp) / (n - 1) cannot be part of the result
         // so for efficiency we crop these out as candidates before sorting
-        float cutoff = (1.0f - topp) / (n - 1);
-        for (int i = 0; i < indices.length; i++) {
+        float cutoff = (1.0f - topp) / Math.max(1, n - 1);
+        for (int i = 0; i < n; i++) {
             if (logits.get(i) >= cutoff) {
                 indices[head++] = i;
             } else {
                 indices[tail--] = i;
             }
         }
+        if (head == 0) {
+            return new Nucleus(0, 0, 0.0f);
+        }
 
-        return processTopP(logits, comparator, head);
-    }
-
-    /**
-     * Common implementation for processing top-p sampling once indices are prepared. Uses a
-     * type-specific value getter function to access tensor values.
-     */
-    private int processTopP(Logits logits, Comparator<Integer> comparator, int n0) {
         // build heap O(n0)
-        for (int i = n0 / 2 - 1; i >= 0; --i) {
-            siftDown(indices, i, n0, comparator);
+        for (int i = head / 2 - 1; i >= 0; --i) {
+            siftDown(indices, i, head, comparator);
         }
 
         // truncate the list where cumulative probability of the largest k elements exceeds topp
         // O(k lg n0)
         float cumulativeProb = 0.0f;
         int lastIndex = 0;
-        for (int i = n0 - 1; i >= 0; i--) {
+        for (int i = head - 1; i >= 0; i--) {
             swap(indices, 0, i);
 
             cumulativeProb += logits.get(indices[i]);
@@ -110,17 +113,68 @@ public final class ToppSampler implements Sampler {
             }
             siftDown(indices, 0, i - 1, comparator);
         }
+        return new Nucleus(head, lastIndex, cumulativeProb);
+    }
+
+    /**
+     * Truncates and renormalizes a probability distribution {@code probs} in-place using the exact
+     * same nucleus selection (including boundary tie-breaking) as {@link #sampleToken(Logits)}.
+     */
+    public static void truncateInPlace(float[] probs, float topp) {
+        int n = probs.length;
+        if (n <= 1) {
+            return;
+        }
+        int[] indices = new int[n];
+        Logits view =
+                new Logits() {
+                    @Override
+                    public int size() {
+                        return n;
+                    }
+
+                    @Override
+                    public float get(int index) {
+                        return probs[index];
+                    }
+
+                    @Override
+                    public void divideInPlace(int from, int to, float value) {}
+
+                    @Override
+                    public void softmaxInPlace(int from, int to) {}
+                };
+        Nucleus nucleus = selectNucleus(view, topp, indices);
+        if (nucleus.head() == 0 || nucleus.cumulativeProb() <= 0.0f) {
+            return;
+        }
+        int kept = nucleus.head() - nucleus.lastIndex();
+        float[] keptVals = new float[kept];
+        float inv = 1.0f / nucleus.cumulativeProb();
+        for (int k = 0; k < kept; k++) {
+            keptVals[k] = probs[indices[nucleus.lastIndex() + k]] * inv;
+        }
+        java.util.Arrays.fill(probs, 0.0f);
+        for (int k = 0; k < kept; k++) {
+            probs[indices[nucleus.lastIndex() + k]] = keptVals[k];
+        }
+    }
+
+    /** Top-p sampling. */
+    @Override
+    public int sampleToken(Logits logits) {
+        Nucleus nucleus = selectNucleus(logits, topp, indices);
 
         // sample from the truncated list
-        float r = rng.nextFloat(1f) * cumulativeProb;
+        float r = rng.nextFloat(1f) * nucleus.cumulativeProb();
         float cdf = 0.0f;
-        for (int i = n0 - 1; i >= lastIndex; i--) {
+        for (int i = nucleus.head() - 1; i >= nucleus.lastIndex(); i--) {
             cdf += logits.get(indices[i]);
             if (r < cdf) {
                 return indices[i];
             }
         }
 
-        return indices[lastIndex]; // in case of rounding errors
+        return indices[nucleus.lastIndex()]; // in case of rounding errors
     }
 }

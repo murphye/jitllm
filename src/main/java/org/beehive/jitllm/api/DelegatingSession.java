@@ -473,7 +473,9 @@ final class DelegatingSession implements GenerationSession {
         position += promptTokens.size() + responseTokens.size();
         int writtenEnd =
                 position + seedSlot - (lastTurnComplete || responseTokens.isEmpty() ? 0 : 1);
-        highWaterMark = Math.max(highWaterMark, writtenEnd);
+        var execState = runtime.executionState();
+        int speculativeWriteEnd = execState != null ? execState.maxKvWriteEnd() : 0;
+        highWaterMark = Math.max(highWaterMark, Math.max(writtenEnd, speculativeWriteEnd));
         // Before carryUnconsumedToken steps the position back over a token it carries: that token
         // still filled the context this turn.
         boolean contextFull = position + seedSlot >= contextLength;

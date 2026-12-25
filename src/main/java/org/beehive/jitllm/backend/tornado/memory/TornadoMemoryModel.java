@@ -228,6 +228,37 @@ public final class TornadoMemoryModel {
             java.util.Optional<BatchPrefillWorkspace> prefill,
             long prepackScratchBytes,
             boolean sharedPlan) {
+        return predict(
+                weights,
+                config,
+                policy,
+                device,
+                configuredBudgetBytes,
+                keyValue,
+                prefill,
+                prepackScratchBytes,
+                sharedPlan,
+                0L,
+                0L);
+    }
+
+    /**
+     * {@link #predict(WeightFootprint, Configuration, ExecutionPolicy, Device, long,
+     * KeyValueReservation, java.util.Optional, long, boolean)} including optional per-plan DFlash2
+     * drafter device weight and workspace allocations.
+     */
+    public static MemoryPlan predict(
+            WeightFootprint weights,
+            Configuration config,
+            ExecutionPolicy policy,
+            Device device,
+            long configuredBudgetBytes,
+            KeyValueReservation keyValue,
+            java.util.Optional<BatchPrefillWorkspace> prefill,
+            long prepackScratchBytes,
+            boolean sharedPlan,
+            long dflashWeightsBytes,
+            long dflashWorkspaceBytes) {
         int layoutFamilies = layerGraphFamilies(policy, config.numberOfLayers());
         // How many of those families upload the weights, which is what costs memory. A family
         // that consumes another's copy costs graphs and not gigabytes.
@@ -438,6 +469,27 @@ public final class TornadoMemoryModel {
                             0L));
         }
 
+        // ── optional experimental DFlash2 drafter weights & workspace ────────
+        boolean hasDFlash2 = dflashWeightsBytes > 0 || dflashWorkspaceBytes > 0;
+        if (dflashWeightsBytes > 0) {
+            components.add(
+                    new MemoryComponent(
+                            "DFlash2 drafter weights (device)",
+                            BufferClass.WEIGHTS_PER_LAYER,
+                            dflashWeightsBytes * planCopies,
+                            1,
+                            0L));
+        }
+        if (dflashWorkspaceBytes > 0) {
+            components.add(
+                    new MemoryComponent(
+                            "DFlash2 drafter KV & workspace",
+                            BufferClass.BATCH_STAGING,
+                            dflashWorkspaceBytes * planCopies,
+                            1,
+                            0L));
+        }
+
         // EXACT only when the topology agrees with its own layout arithmetic. A layout that grew
         // a layer family without saying so downgrades the plan instead of keeping a stale EXACT,
         // and admission does not enforce on anything but EXACT.
@@ -459,6 +511,7 @@ public final class TornadoMemoryModel {
         MemoryPlan.Confidence confidence =
                 (measuredOnThisBackend
                                 && !nativePrefill
+                                && !hasDFlash2
                                 && workspace.isEmpty()
                                 && TornadoGraphTopology.verify(
                                         ExecutionMode.of(policy), config.numberOfLayers()))
@@ -477,7 +530,8 @@ public final class TornadoMemoryModel {
                         + "; kv "
                         + (effectiveKv.fp16() ? "FP16" : "FP32")
                         + keyValueAssumption(effectiveKv, effectiveSharedPlan)
-                        + (staging > 0 ? "; native prefill" : ""));
+                        + (staging > 0 ? "; native prefill" : "")
+                        + (hasDFlash2 ? "; dflash2" : ""));
     }
 
     private static String keyValueComponentName(

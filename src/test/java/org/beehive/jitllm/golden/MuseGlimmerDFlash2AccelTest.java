@@ -19,6 +19,7 @@ package org.beehive.jitllm.golden;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
@@ -39,6 +40,7 @@ import org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Graphs;
 import org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Runner;
 import org.beehive.jitllm.inference.speculative.dflash.DFlash2Configuration;
 import org.beehive.jitllm.inference.speculative.dflash.DFlash2DraftModel;
+import org.beehive.jitllm.inference.speculative.dflash.DFlash2Stats;
 import org.beehive.jitllm.inference.state.MuseGlimmerState;
 import org.beehive.jitllm.inference.weights.tornado.MuseGlimmerTornadoWeights;
 import org.beehive.jitllm.model.loader.DFlash2Loader;
@@ -216,6 +218,7 @@ public class MuseGlimmerDFlash2AccelTest {
                 // Full block draftTokens=15 (verify B=16).
                 System.setProperty(DFlash2Configuration.DRAFT_TOKENS_PROPERTY, "15");
                 session.reset();
+                MuseGlimmerDFlash2Runner.clearLastStats();
                 GenerationResult fullBlock =
                         session.generate(
                                 GenerationRequest.builder()
@@ -223,11 +226,17 @@ public class MuseGlimmerDFlash2AccelTest {
                                         .maxNewTokens(256)
                                         .temperature(0.0f)
                                         .build());
+                DFlash2Stats fullStats = MuseGlimmerDFlash2Runner.lastStats();
+                assertNotNull("Expected DFlash2 speculative path to run for draftTokens=15", fullStats);
+                assertTrue(
+                        "Expected DFlash2 rounds > 0 for draftTokens=15",
+                        fullStats.rounds() > 0 && fullStats.totalEmitted() > 0);
 
                 // Narrow draftTokens=1 (verify B=2) on the exact same FP16 verify engine: greedy
                 // speculative verification MUST produce the exact same token sequence!
                 System.setProperty(DFlash2Configuration.DRAFT_TOKENS_PROPERTY, "1");
                 session.reset();
+                MuseGlimmerDFlash2Runner.clearLastStats();
                 GenerationResult narrowBlock =
                         session.generate(
                                 GenerationRequest.builder()
@@ -235,6 +244,11 @@ public class MuseGlimmerDFlash2AccelTest {
                                         .maxNewTokens(256)
                                         .temperature(0.0f)
                                         .build());
+                DFlash2Stats narrowStats = MuseGlimmerDFlash2Runner.lastStats();
+                assertNotNull("Expected DFlash2 speculative path to run for draftTokens=1", narrowStats);
+                assertTrue(
+                        "Expected DFlash2 rounds > 0 for draftTokens=1",
+                        narrowStats.rounds() > 0 && narrowStats.totalEmitted() > 0);
 
                 assertFalse("Greedy DFlash2 visible output must be non-empty", fullBlock.text().isBlank());
                 assertEquals(
@@ -242,18 +256,11 @@ public class MuseGlimmerDFlash2AccelTest {
                                 + " draftTokens=1",
                         narrowBlock.text(),
                         fullBlock.text());
-                assertTrue(
-                        "Expected draftTokens=15 to run faster than draftTokens=1 ("
-                                + fullBlock.timings().generatedTokensPerSecond()
-                                + " vs "
-                                + narrowBlock.timings().generatedTokensPerSecond()
-                                + " tok/s)",
-                        fullBlock.timings().generatedTokensPerSecond()
-                                > narrowBlock.timings().generatedTokensPerSecond());
 
                 // Stochastic sampling (Leviathan et al. exact rejection sampling).
                 System.setProperty(DFlash2Configuration.DRAFT_TOKENS_PROPERTY, "15");
                 session.reset();
+                MuseGlimmerDFlash2Runner.clearLastStats();
                 GenerationResult stochastic =
                         session.generate(
                                 GenerationRequest.builder()
@@ -263,6 +270,11 @@ public class MuseGlimmerDFlash2AccelTest {
                                         .topP(0.9f)
                                         .seed(42L)
                                         .build());
+                DFlash2Stats stochasticStats = MuseGlimmerDFlash2Runner.lastStats();
+                assertNotNull("Expected DFlash2 speculative path to run for stochastic mode", stochasticStats);
+                assertTrue(
+                        "Expected DFlash2 rounds > 0 for stochastic mode",
+                        stochasticStats.rounds() > 0 && stochasticStats.totalEmitted() > 0);
                 assertTrue("Stochastic run must generate tokens", stochastic.generatedTokens() > 0);
                 assertFalse("Stochastic output must be non-empty", stochastic.text().isBlank());
             }

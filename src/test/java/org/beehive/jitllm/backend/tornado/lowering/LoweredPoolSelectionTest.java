@@ -23,6 +23,7 @@ import static org.junit.Assert.assertTrue;
 import org.beehive.jitllm.runtime.model.ArchitectureId;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy.PhaseStrategy;
+import org.beehive.jitllm.runtime.policy.ExecutionPolicy.SamplingResidency;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import org.junit.After;
 import org.junit.Test;
@@ -59,6 +60,12 @@ public class LoweredPoolSelectionTest {
         assertFalse(LoweredPlanSelection.mayHandle(LLAMA, DataType.Q8_0, SINGLE_TOKEN));
         assertFalse(LoweredPlanSelection.mayHandle(QWEN3, DataType.F16, SINGLE_TOKEN));
         assertFalse(LoweredPlanSelection.mayHandle(LLAMA, DataType.F16, PREFILL_DECODE));
+        ExecutionPolicy deviceSampling =
+                ExecutionPolicy.builder()
+                        .phaseStrategy(PhaseStrategy.SINGLE_TOKEN)
+                        .samplingResidency(SamplingResidency.DEVICE)
+                        .build();
+        assertFalse(LoweredPlanSelection.mayHandle(LLAMA, DataType.F16, deviceSampling));
         // An unknown weight type assumes the lowered path, so the pool is over- not under-counted.
         assertTrue(LoweredPlanSelection.mayHandle(LLAMA, null, SINGLE_TOKEN));
     }

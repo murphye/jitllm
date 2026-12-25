@@ -69,27 +69,49 @@ public final class MuseGlimmerForward {
 
             normPerHead(s.q, layers.queryNorm()[l], config.numberOfHeads(), headSize, eps);
             normPerHead(s.k, layers.keyNorm()[l], config.numberOfKeyValueHeads(), headSize, eps);
-            if (config.isSlidingWindowLayer(l)) {
-                CpuOperations.rope(
-                        s.q,
-                        s.k,
-                        weights.freq_cis_real,
-                        weights.freq_cis_imag,
-                        position,
-                        qDim,
-                        kvDim,
-                        headSize);
+            boolean sliding = config.isSlidingWindowLayer(l);
+            if (sliding) {
+                if (weights.freq_cis_real.size() == headSize / 2) {
+                    CpuOperations.ropeWithInverseFrequencies(
+                            s.q, s.k, weights.freq_cis_real, position, qDim, kvDim, headSize);
+                } else {
+                    CpuOperations.rope(
+                            s.q,
+                            s.k,
+                            weights.freq_cis_real,
+                            weights.freq_cis_imag,
+                            position,
+                            qDim,
+                            kvDim,
+                            headSize);
+                }
             }
 
-            CpuOperations.appendKeyValue(s.k, s.v, s.keyCache[l], s.valueCache[l], position, kvDim);
-            CpuOperations.attention(
-                    s.q,
-                    s.keyCache[l],
-                    s.valueCache[l],
-                    s.att,
-                    s.attentionOut,
-                    position,
-                    attentionShape(config, l));
+            if (sliding) {
+                int ring = s.cpuSlidingCacheCapacity;
+                CpuOperations.appendKeyValue(
+                        s.k, s.v, s.keyCache[l], s.valueCache[l], position % ring, kvDim);
+                CpuOperations.attentionRing(
+                        s.q,
+                        s.keyCache[l],
+                        s.valueCache[l],
+                        s.att,
+                        s.attentionOut,
+                        position,
+                        attentionShape(config, l),
+                        ring);
+            } else {
+                CpuOperations.appendKeyValue(
+                        s.k, s.v, s.keyCache[l], s.valueCache[l], position, kvDim);
+                CpuOperations.attention(
+                        s.q,
+                        s.keyCache[l],
+                        s.valueCache[l],
+                        s.att,
+                        s.attentionOut,
+                        position,
+                        attentionShape(config, l));
+            }
             applyOutputGate(s.attentionOut, s.outputGate);
 
             CpuOperations.matVec(weights.wo[l], s.attentionOut, s.xb2, dim, qDim);

@@ -119,6 +119,16 @@ public final class TornadoWorkspace {
             wrapValueCacheFP16; // Optional half-precision value cache (see StorageOptions); null
 
     // unless enabled.
+
+    // muse-glimmer. Sliding-window layers share one ring-buffered cache addressed through a
+    // wrapping block table; global layers each hold their own cache so contexts up to 1M+ stay
+    // inside Java's int-indexed array bound.
+    public HalfFloatArray wrapSlidingKeyCacheFP16;
+    public HalfFloatArray wrapSlidingValueCacheFP16;
+    public IntArray wrapSlidingBlockTable;
+    public HalfFloatArray[] wrapGlobalKeyCachesFP16;
+    public HalfFloatArray[] wrapGlobalValueCachesFP16;
+
     // @formatter:off
     /**
      * The normalized activation, quantized per block of 32 for the packed-integer projections: four

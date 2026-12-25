@@ -97,8 +97,13 @@ public final class ModelLoader {
         return org.beehive.jitllm.format.GGUF.loadGGUFMetadata(ggufPath).getMetadata();
     }
 
-    /** A model file's architecture identity and configuration. */
-    public record Description(ArchitectureId architecture, Configuration configuration) {}
+    /** A model file's architecture identity, configuration, and GPU projection weight type. */
+    public record Description(
+            ArchitectureId architecture, Configuration configuration, DataType weightType) {
+        public Description(ArchitectureId architecture, Configuration configuration) {
+            this(architecture, configuration, null);
+        }
+    }
 
     /**
      * What a load of this file would be, from its metadata alone: the identity its provider gives
@@ -110,8 +115,23 @@ public final class ModelLoader {
     public static Description describe(Path ggufPath, int contextLength) throws IOException {
         ModelSource source = ModelSource.ofFile(ggufPath);
         ModelProvider provider = ModelProviders.select(source);
-        return new Description(
-                provider.architecture(source), provider.configuration(source, contextLength));
+        Configuration config = provider.configuration(source, contextLength);
+        DataType weightType = provider.projectionDataType(source, config);
+        if (weightType == null) {
+            weightType = fileTypeWeightType(source.gguf().getMetadata().get("general.file_type"));
+        }
+        return new Description(provider.architecture(source), config, weightType);
+    }
+
+    private static DataType fileTypeWeightType(Object fileType) {
+        if (fileType instanceof Integer ft) {
+            return switch (ft) {
+                case 1 -> DataType.F16;
+                case 7 -> DataType.Q8_0;
+                default -> null;
+            };
+        }
+        return null;
     }
 
     /**
@@ -180,8 +200,9 @@ public final class ModelLoader {
         java.util.function.Predicate<String> hostOnly =
                 Qwen4ExpModelLoader.hostOnlyTensors(gguf.getMetadata());
         for (GGUF.GGUFTensorInfo info : gguf.getTensorInfos().values()) {
-            if (info.name().equals("rope_freqs.weight")) {
-                continue; // not materialized: folded into the host-built RoPE table
+            if (info.name().equals("rope_freqs.weight")
+                    || info.name().startsWith("per_layer_token_embd.")) {
+                continue; // host-only: folded into RoPE or gathered per token on the host
             }
             if (hostOnly.test(info.name())) {
                 continue; // read on the host, never uploaded
@@ -232,6 +253,48 @@ public final class ModelLoader {
             largest = Math.max(largest, bytes);
         }
         return largest;
+    }
+
+    /**
+     * GPU-materialized projection {@link DataType} matching {@link #keptType} over an
+     * architecture's own {@code roles} and declared {@code layers}, read from already-parsed GGUF
+     * descriptors without opening any file channel.
+     */
+    public static DataType keptTypeFromDescriptors(GGUF gguf, int layers, String... roles) {
+        Map<String, GGUF.GGUFTensorInfo> infos = gguf.getTensorInfos();
+        boolean found = false;
+        boolean allF16 = true;
+        DataType kept = DataType.Q8_0;
+        for (String role : roles) {
+            for (int l = 0; l < layers; l++) {
+                GGUF.GGUFTensorInfo info = infos.get("blk." + l + "." + role);
+                if (info == null) {
+                    continue;
+                }
+                DataType type = materializedGpuType(info.ggmlType());
+                if (type == null) {
+                    return null;
+                }
+                found = true;
+                allF16 &= type == DataType.F16;
+                if (kept == DataType.Q8_0 && type != DataType.Q8_0 && type != DataType.F16) {
+                    kept = type;
+                }
+            }
+        }
+        return found ? (allF16 ? DataType.F16 : kept) : null;
+    }
+
+    private static DataType materializedGpuType(GGMLType fileType) {
+        if (fileType == GGMLType.Q3_K) {
+            return DataType.Q6_K;
+        }
+        try {
+            return DataTypeMapping.materializedType(
+                    fileType, org.beehive.jitllm.runtime.tensor.ExecutionTarget.GPU);
+        } catch (UnsupportedOperationException e) {
+            return null;
+        }
     }
 
     public static FloatTensor loadTensor(GGMLTensorEntry entry) {

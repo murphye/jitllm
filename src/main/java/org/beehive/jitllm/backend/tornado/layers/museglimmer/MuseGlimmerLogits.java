@@ -158,10 +158,38 @@ public final class MuseGlimmerLogits {
 
         @Override
         protected void configureAdditionalConsumes(TaskGraph logits) {
-            super.configureAdditionalConsumes(logits);
+            MuseGlimmerConfiguration c = (MuseGlimmerConfiguration) config;
+            var ws = state.workspace;
+            if (c.slidingWindowLayerCount() > 0) {
+                logits.consumeFromDevice(
+                        MuseGlimmerLayers.graphNameForLayer(c.lastSlidingWindowLayer()),
+                        ws.wrapSlidingKeyCacheFP16,
+                        ws.wrapSlidingValueCacheFP16,
+                        ws.wrapSlidingBlockTable);
+            }
+            if (c.globalLayerCount() > 0) {
+                logits.consumeFromDevice(
+                        MuseGlimmerLayers.graphNameForLayer(c.lastGlobalLayer()),
+                        ws.wrapBlockTable);
+            }
             if (packedVocabulary((TornadoWeights) weights)) {
                 logits.consumeFromDevice(
                         lastTaskGraphID, PackedActivationTasks.buffers(state.workspace));
+            }
+        }
+
+        @Override
+        protected void configureAdditionalPersists(TaskGraph logits) {
+            MuseGlimmerConfiguration c = (MuseGlimmerConfiguration) config;
+            var ws = state.workspace;
+            if (c.slidingWindowLayerCount() > 0) {
+                logits.persistOnDevice(
+                        ws.wrapSlidingKeyCacheFP16,
+                        ws.wrapSlidingValueCacheFP16,
+                        ws.wrapSlidingBlockTable);
+            }
+            if (c.globalLayerCount() > 0) {
+                logits.persistOnDevice(ws.wrapBlockTable);
             }
         }
 

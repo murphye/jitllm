@@ -83,4 +83,14 @@ public class KeyValueAddressingTest {
         assertTrue(message, message.startsWith("[GPUL-MEM-004] "));
         assertTrue(message, message.contains("74896") && message.contains("131072"));
     }
+
+    /** At 1,048,576 tokens, 16-token blocks need 65,536 entries — one past the 16-bit field. */
+    @Test
+    public void privateBlockSizeStepsUpBeforeThe16BitBlockCountOverflows() {
+        assertEquals(16, KeyValueAddressing.privateBlockSize(4_096, BLOCK));
+        assertEquals(16, KeyValueAddressing.privateBlockSize(1_048_560, BLOCK));
+        assertEquals(32, KeyValueAddressing.privateBlockSize(1_048_576, BLOCK));
+        assertEquals(32, KeyValueAddressing.privateBlockSize(2_097_120, BLOCK));
+        assertEquals(64, KeyValueAddressing.privateBlockSize(2_097_152, BLOCK));
+    }
 }

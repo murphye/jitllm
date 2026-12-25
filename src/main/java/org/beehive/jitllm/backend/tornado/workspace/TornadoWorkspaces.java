@@ -90,6 +90,41 @@ public final class TornadoWorkspaces {
         }
     }
 
+    /**
+     * A wrapping block table for a sliding-window ring buffer: logical block b maps to b % ring.
+     */
+    public static void slidingRingBlockTable(
+            TornadoWorkspace workspace, int logicalBlocks, int ringBlocks) {
+        workspace.wrapSlidingBlockTable = new IntArray(logicalBlocks);
+        for (int b = 0; b < logicalBlocks; b++) {
+            workspace.wrapSlidingBlockTable.set(b, b % ringBlocks);
+        }
+    }
+
+    /**
+     * Muse Glimmer's split FP16 key/value caches: one ring-buffered pair shared across every
+     * sliding-window layer, and one full-context pair per global layer so each array stays inside
+     * {@code int}-indexed limits at 1M+ context.
+     */
+    public static void museGlimmerKeyValueFP16(
+            TornadoWorkspace workspace,
+            int globalLayers,
+            int globalElementsPerLayer,
+            int slidingElements) {
+        if (globalLayers > 0) {
+            workspace.wrapGlobalKeyCachesFP16 = new HalfFloatArray[globalLayers];
+            workspace.wrapGlobalValueCachesFP16 = new HalfFloatArray[globalLayers];
+            for (int g = 0; g < globalLayers; g++) {
+                workspace.wrapGlobalKeyCachesFP16[g] = zeroedHalfFloats(globalElementsPerLayer);
+                workspace.wrapGlobalValueCachesFP16[g] = zeroedHalfFloats(globalElementsPerLayer);
+            }
+        }
+        if (slidingElements > 0) {
+            workspace.wrapSlidingKeyCacheFP16 = zeroedHalfFloats(slidingElements);
+            workspace.wrapSlidingValueCacheFP16 = zeroedHalfFloats(slidingElements);
+        }
+    }
+
     /** A session's own zeroed FP32 key/value pair. */
     public static void privateKeyValueFP32(TornadoWorkspace workspace, int elements) {
         workspace.wrapKeyCache = new FloatArray(elements);

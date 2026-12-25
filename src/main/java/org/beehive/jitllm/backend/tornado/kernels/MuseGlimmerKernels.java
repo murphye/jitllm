@@ -237,9 +237,9 @@ public final class MuseGlimmerKernels {
     // @formatter:off
     /**
      * Each head of one token's query and key normalized with its learned scale, rotated by the
-     * precomputed frequencies where {@code rotate} is 1, and the keys and values stored in the
-     * cache. Worker: {@code heads + kvHeads} work-groups of {@link #HEAD_LOCAL} lanes, a lane per
-     * pair of a 128-wide head.
+     * per-pair inverse frequencies {@code invFreq} where {@code rotate} is 1, and the keys and
+     * values stored in the cache. Worker: {@code heads + kvHeads} work-groups of {@link
+     * #HEAD_LOCAL} lanes, a lane per pair of a 128-wide head.
      */
     // @formatter:on
     public static void normRotateCache(
@@ -250,8 +250,7 @@ public final class MuseGlimmerKernels {
             FloatArray v,
             FloatArray queryNorm,
             FloatArray keyNorm,
-            FloatArray cos,
-            FloatArray sin,
+            FloatArray invFreq,
             HalfFloatArray keyCache,
             HalfFloatArray valueCache,
             int heads,
@@ -282,9 +281,9 @@ public final class MuseGlimmerKernels {
             float c = 1.0f;
             float s = 0.0f;
             if (rotate == 1) {
-                int f = pos * (headSize / 2) + lane;
-                c = cos.get(f);
-                s = sin.get(f);
+                float angle = pos * invFreq.get(lane);
+                c = TornadoMath.cos(angle);
+                s = TornadoMath.sin(angle);
             }
             float ra = a * c - b * s;
             float rb = a * s + b * c;
@@ -323,8 +322,7 @@ public final class MuseGlimmerKernels {
             FloatArray v,
             FloatArray queryNorm,
             FloatArray keyNorm,
-            FloatArray cos,
-            FloatArray sin,
+            FloatArray invFreq,
             HalfFloatArray keyCache,
             HalfFloatArray valueCache,
             int headCounts,
@@ -368,9 +366,9 @@ public final class MuseGlimmerKernels {
             float c = 1.0f;
             float s = 0.0f;
             if (rotate == 1) {
-                int f = pos * (headSize / 2) + lane;
-                c = cos.get(f);
-                s = sin.get(f);
+                float angle = pos * invFreq.get(lane);
+                c = TornadoMath.cos(angle);
+                s = TornadoMath.sin(angle);
             }
             float ra = a * c - b * s;
             float rb = a * s + b * c;

@@ -23,6 +23,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.util.List;
 import java.util.Map;
+import org.beehive.jitllm.model.museglimmer.MuseGlimmerConfiguration;
 import org.junit.Test;
 
 /**
@@ -120,5 +121,18 @@ public class OpenAIServerContextLengthTest {
     public void theEnginePathAsksTheLoaderForTheModelsOwnWindowWhenNoneIsGiven() {
         assertEquals(-1, OpenAIServer.loaderContextLength(0));
         assertEquals(8192, OpenAIServer.loaderContextLength(8192));
+    }
+
+    @Test
+    public void privateServerAddressingHonorsSplitCacheFamiliesUpToOneMillion() {
+        MuseGlimmerConfiguration museGlimmer1M =
+                new MuseGlimmerConfiguration(
+                        "Q8_0", 6656, 19968, 52, 32, 2, 128, 262144, 1_048_576, 1_048_576, 1e-5f,
+                        500000f, 2048, 4, 0.25f, 20f);
+        ServerOptions singleSession =
+                ServerOptions.parse(new String[] {"--model", "muse-glimmer.gguf"});
+        assertTrue(
+                "non-continuous server must accept 1M context for split-KV muse-glimmer",
+                OpenAIServer.addressableContextLength(museGlimmer1M, singleSession) >= 1_048_576);
     }
 }

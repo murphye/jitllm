@@ -468,20 +468,11 @@ public final class OpenAIServer implements AutoCloseable {
             throws IOException {
         Configuration described = ModelLoader.describe(path, -1).configuration();
         int own = described.contextLength();
-        int block = KeyValueReservation.BLOCK_SIZE_TOKENS;
         // Continuous batching keeps every slot in one pooled array; the default path gives each
         // session its own.
         int addressable =
-                options.continuousBatching()
-                        ? KeyValueAddressing.largestPooledContext(
-                                described.keyValueLayerCount(),
-                                described.keyValueAddressingWidth(),
-                                block,
-                                options.batchSlots())
-                        : KeyValueAddressing.largestPrivateContext(
-                                described.keyValueLayerCount(),
-                                described.keyValueAddressingWidth(),
-                                block);
+                addressableContextLength(
+                        described, options, modelOptions.executionPolicy().prefillBatchSize());
         if (requested > 0) {
             int effective = Math.min(requested, own);
             if (effective > addressable) {
@@ -532,6 +523,27 @@ public final class OpenAIServer implements AutoCloseable {
                                 + why
                                 + ". Set --ctx-size to choose another.");
         return chosen;
+    }
+
+    /**
+     * Largest context one key/value layout can address for {@code described} under {@code options}.
+     * Continuous batching keeps every slot in one pooled array; the default path delegates to the
+     * family's private layout so split-cache families are not capped at a flat monolithic array.
+     */
+    static int addressableContextLength(Configuration described, ServerOptions options) {
+        return addressableContextLength(described, options, 1);
+    }
+
+    static int addressableContextLength(
+            Configuration described, ServerOptions options, int prefillBatchSize) {
+        int block = KeyValueReservation.BLOCK_SIZE_TOKENS;
+        return options.continuousBatching()
+                ? KeyValueAddressing.largestPooledContext(
+                        described.keyValueLayerCount(),
+                        described.keyValueAddressingWidth(),
+                        block,
+                        options.batchSlots())
+                : described.largestAddressablePrivateContext(block, prefillBatchSize);
     }
 
     /** {@code options} with its context length set to {@code contextLength}. */

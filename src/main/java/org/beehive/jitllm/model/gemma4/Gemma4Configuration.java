@@ -159,6 +159,26 @@ public record Gemma4Configuration(
         return embeddingLengthPerLayer > 0;
     }
 
+    /**
+     * Chunk-wide per-layer-embedding and post-norm staging buffers allocated unconditionally in
+     * {@code Gemma4State.allocateBatchPrefillWorkspace} (with 1-element minimum sizes when a model
+     * has no PLE table).
+     */
+    @Override
+    public long additionalBatchWorkspaceBytes(int batchSize) {
+        if (batchSize <= 1) {
+            return 0L;
+        }
+        long padded = (batchSize + 127L) & ~127L;
+        long perLayerTotal = Math.max(1L, (long) numberOfLayers * embeddingLengthPerLayer);
+        long segment = Math.max(1L, embeddingLengthPerLayer);
+        return padded
+                * (3L * perLayerTotal * Float.BYTES
+                        + segment * (Float.BYTES + Short.BYTES)
+                        + (long) dim * (Float.BYTES + Short.BYTES)
+                        + Float.BYTES);
+    }
+
     @Override
     public String quantization() {
         return quantization;

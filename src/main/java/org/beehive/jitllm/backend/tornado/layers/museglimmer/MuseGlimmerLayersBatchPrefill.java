@@ -41,6 +41,8 @@ import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
+import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 
 // @formatter:off
 /**
@@ -104,10 +106,7 @@ public final class MuseGlimmerLayersBatchPrefill implements BatchPrefillTransfor
             ws.wrapHbBatch,
             ws.woOut,
             ws.w2Out,
-            ws.wrapKeyCacheFP16,
-            ws.wrapValueCacheFP16,
-            weights.freq_cis_realFlat.asFloatArray(),
-            weights.freq_cis_imagFlat.asFloatArray()
+            weights.freq_cis_realFlat.asFloatArray()
         };
     }
 
@@ -117,10 +116,10 @@ public final class MuseGlimmerLayersBatchPrefill implements BatchPrefillTransfor
 
     private TaskGraph layer(int l) {
         var ws = state.workspace;
+        boolean sliding = config.isSlidingWindowLayer(l);
         TaskGraph graph = family.taskGraph(GraphNames.batchPrefillLayer(l));
         if (l == 0) {
-            graph.transferToDevice(
-                    DataTransferMode.EVERY_EXECUTION, ws.batchStartPosHolder, ws.wrapBlockTable);
+            graph.transferToDevice(DataTransferMode.EVERY_EXECUTION, ws.batchStartPosHolder);
             graph.transferToDevice(DataTransferMode.FIRST_EXECUTION, scratch());
             graph.transferToDevice(DataTransferMode.FIRST_EXECUTION, ws.ffnUpResult);
             graph.consumeFromDevice(GraphNames.PREFILL_ACTIVATION, ws.wrapXBatch);
@@ -128,11 +127,35 @@ public final class MuseGlimmerLayersBatchPrefill implements BatchPrefillTransfor
             String previous = family.batchPrefillLayer(l - 1);
             graph.consumeFromDevice(previous, scratch());
             graph.consumeFromDevice(
-                    previous,
-                    ws.ffnUpResult,
-                    ws.wrapXBatch,
-                    ws.batchStartPosHolder,
-                    ws.wrapBlockTable);
+                    previous, ws.ffnUpResult, ws.wrapXBatch, ws.batchStartPosHolder);
+        }
+        if (sliding) {
+            int prevSliding = config.previousSlidingWindowLayer(l);
+            if (prevSliding < 0) {
+                graph.transferToDevice(
+                        DataTransferMode.FIRST_EXECUTION,
+                        ws.wrapSlidingKeyCacheFP16,
+                        ws.wrapSlidingValueCacheFP16,
+                        ws.wrapSlidingBlockTable);
+            } else {
+                graph.consumeFromDevice(
+                        family.batchPrefillLayer(prevSliding),
+                        ws.wrapSlidingKeyCacheFP16,
+                        ws.wrapSlidingValueCacheFP16,
+                        ws.wrapSlidingBlockTable);
+            }
+        } else {
+            int g = config.globalLayerIndex(l);
+            graph.transferToDevice(
+                    DataTransferMode.FIRST_EXECUTION,
+                    ws.wrapGlobalKeyCachesFP16[g],
+                    ws.wrapGlobalValueCachesFP16[g]);
+            int prevGlobal = config.previousGlobalLayer(l);
+            if (prevGlobal < 0) {
+                graph.transferToDevice(DataTransferMode.FIRST_EXECUTION, ws.wrapBlockTable);
+            } else {
+                graph.consumeFromDevice(family.batchPrefillLayer(prevGlobal), ws.wrapBlockTable);
+            }
         }
         UnifiedMemoryWeights.upload(graph, ws, MuseGlimmerLayers.layerWeights(weights, l));
         if (l == 0) {
@@ -147,7 +170,19 @@ public final class MuseGlimmerLayersBatchPrefill implements BatchPrefillTransfor
         }
         attention(graph, l);
         feedForward(graph, l);
-        graph.persistOnDevice(ws.wrapXBatch, ws.wrapKeyCacheFP16, ws.wrapValueCacheFP16);
+        graph.persistOnDevice(ws.wrapXBatch);
+        if (sliding) {
+            graph.persistOnDevice(
+                    ws.wrapSlidingKeyCacheFP16,
+                    ws.wrapSlidingValueCacheFP16,
+                    ws.wrapSlidingBlockTable);
+        } else {
+            int g = config.globalLayerIndex(l);
+            graph.persistOnDevice(
+                    ws.wrapGlobalKeyCachesFP16[g],
+                    ws.wrapGlobalValueCachesFP16[g],
+                    ws.wrapBlockTable);
+        }
         return graph;
     }
 
@@ -203,6 +238,28 @@ public final class MuseGlimmerLayersBatchPrefill implements BatchPrefillTransfor
                 dim,
                 qDim,
                 false);
+        HalfFloatArray keyCache;
+        HalfFloatArray valueCache;
+        IntArray blockTable;
+        int cacheLayer;
+        int blockCfg;
+        int blockStride;
+        if (sliding) {
+            keyCache = ws.wrapSlidingKeyCacheFP16;
+            valueCache = ws.wrapSlidingValueCacheFP16;
+            blockTable = ws.wrapSlidingBlockTable;
+            cacheLayer = config.slidingWindowLayerIndex(l);
+            blockCfg = state.slidingKvBlockCfg;
+            blockStride = state.slidingKvBlockStride;
+        } else {
+            int g = config.globalLayerIndex(l);
+            keyCache = ws.wrapGlobalKeyCachesFP16[g];
+            valueCache = ws.wrapGlobalValueCachesFP16[g];
+            blockTable = ws.wrapBlockTable;
+            cacheLayer = 0;
+            blockCfg = state.kvBlockCfg;
+            blockStride = state.kvBlockStride;
+        }
         graph.task(
                 "batch_rope_kv",
                 MuseGlimmerKernels::normRotateCacheRows,
@@ -214,18 +271,17 @@ public final class MuseGlimmerLayersBatchPrefill implements BatchPrefillTransfor
                 extra.queryNorm()[l].asFloatArray(),
                 extra.keyNorm()[l].asFloatArray(),
                 weights.freq_cis_realFlat.asFloatArray(),
-                weights.freq_cis_imagFlat.asFloatArray(),
-                ws.wrapKeyCacheFP16,
-                ws.wrapValueCacheFP16,
+                keyCache,
+                valueCache,
                 config.numberOfHeads() | config.numberOfKeyValueHeads() << 16,
                 config.headSize(),
                 0,
                 config.rmsNormEps(),
                 sliding ? 1 : 0,
-                l,
-                ws.wrapBlockTable,
-                state.kvBlockCfg,
-                state.kvBlockStride);
+                cacheLayer,
+                blockTable,
+                blockCfg,
+                blockStride);
         if (sliding) {
             graph.task(
                     "batch_attention",
@@ -233,17 +289,17 @@ public final class MuseGlimmerLayersBatchPrefill implements BatchPrefillTransfor
                     context,
                     ws.batchStartPosHolder,
                     ws.wrapQBatch,
-                    ws.wrapKeyCacheFP16,
-                    ws.wrapValueCacheFP16,
+                    keyCache,
+                    valueCache,
                     ws.wrapXbBatch,
                     config.numberOfHeads(),
                     config.headSize(),
                     kvDim,
                     config.kvMul(),
-                    l,
-                    ws.wrapBlockTable,
-                    state.kvBlockCfg,
-                    state.kvBlockStride,
+                    cacheLayer,
+                    blockTable,
+                    blockCfg,
+                    blockStride,
                     qDim,
                     config.slidingWindow());
         } else {
@@ -254,17 +310,17 @@ public final class MuseGlimmerLayersBatchPrefill implements BatchPrefillTransfor
                     context,
                     ws.batchStartPosHolder,
                     ws.wrapQBatch,
-                    ws.wrapKeyCacheFP16,
-                    ws.wrapValueCacheFP16,
+                    keyCache,
+                    valueCache,
                     ws.wrapXbBatch,
                     config.numberOfHeads(),
                     config.headSize(),
                     kvDim,
                     config.kvMul(),
-                    l,
-                    ws.wrapBlockTable,
-                    state.kvBlockCfg,
-                    state.kvBlockStride,
+                    cacheLayer,
+                    blockTable,
+                    blockCfg,
+                    blockStride,
                     qDim);
         }
         graph.task(

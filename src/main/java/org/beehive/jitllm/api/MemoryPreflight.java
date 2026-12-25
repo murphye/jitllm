@@ -26,9 +26,11 @@ import org.beehive.jitllm.backend.tornado.plan.TornadoPlanRegistry;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
 import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.loader.ModelLoader;
+import org.beehive.jitllm.runtime.memory.BufferClass;
 import org.beehive.jitllm.runtime.memory.ContextFit;
 import org.beehive.jitllm.runtime.memory.KeyValueAddressing;
 import org.beehive.jitllm.runtime.memory.KeyValueReservation;
+import org.beehive.jitllm.runtime.memory.MemoryComponent;
 import org.beehive.jitllm.runtime.memory.MemoryPlan;
 import org.beehive.jitllm.runtime.model.ArchitectureId;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
@@ -58,39 +60,97 @@ final class MemoryPreflight {
      */
     static ContextFit largestFittingContext(Path modelFile, ModelOptions options)
             throws IOException {
-        Configuration config = ModelLoader.describe(modelFile, -1).configuration();
+        ModelLoader.Description described = ModelLoader.describe(modelFile, -1);
+        Configuration config = described.configuration();
         int block = KeyValueReservation.BLOCK_SIZE_TOKENS;
         // The window the file declares, not the context the loader resolved without a request:
         // several families (qwen35, deepseek2, glm5-next, kimi-linear, lfm2) resolve "no request"
         // to a short default, 8,192 tokens, so the search never looked past it. Qwen3.8-27B
         // declares 262,144.
         int own = config.contextLengthModel();
+        ExecutionPolicy policy = options.executionPolicy();
         int addressable =
-                KeyValueAddressing.largestPrivateContext(
-                        config.keyValueLayerCount(), config.keyValueAddressingWidth(), block);
+                config.largestAddressablePrivateContext(block, policy.prefillBatchSize());
         int ceiling = Math.min(own, addressable);
         var limit = ceiling < own ? ContextFit.Limit.ADDRESSING : ContextFit.Limit.MODEL;
-        ExecutionPolicy policy = options.executionPolicy();
         if (configuredBudgetBytes() > 0 && !fits(modelFile, ceiling, options, policy)) {
             // The largest whole number of blocks that fits; at least one block, so a model that
             // cannot fit at all still loads and fails with the allocator's own message.
-            int lo = 1;
-            int hi = Math.max(1, ceiling / block);
-            while (lo < hi) {
-                int mid = lo + (hi - lo + 1) / 2;
-                if (fits(modelFile, mid * block, options, policy)) {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            ceiling = lo * block;
+            int maxBlocks = Math.max(1, ceiling / block);
+            int bestBlocks =
+                    largestFittingBlocks(described, modelFile, options, policy, block, maxBlocks);
+            ceiling = bestBlocks * block;
             limit = ContextFit.Limit.MEMORY_BUDGET;
         }
         // Round long contexts down to whole thousands of tokens: 74,880 reads as 74k, and nothing
-        // is lost that a person would choose.
+        // is lost that a person would choose. Re-check fit so rounding cannot cross back below a
+        // pooled-KV fallback boundary into an over-budget duplicated legacy pool.
         int chosen = ceiling >= 4096 && ceiling < own ? ceiling / 1024 * 1024 : ceiling;
+        if (chosen != ceiling
+                && configuredBudgetBytes() > 0
+                && !fits(modelFile, chosen, options, policy)) {
+            chosen = ceiling;
+        }
         return new ContextFit(chosen, own, addressable, limit);
+    }
+
+    /**
+     * Largest block count in {@code [1, maxBlocks]} whose plan fits.
+     *
+     * <p>For unshared legacy plans with pooled KV enabled, memory drops discontinuously once the
+     * context exceeds {@link KeyValueAddressing#largestPooledContext} and falls back to private
+     * caches. Search the private range above that boundary first, and only fall back to searching
+     * the pooled range below it when no private-fallback context fits.
+     */
+    private static int largestFittingBlocks(
+            ModelLoader.Description described,
+            Path modelFile,
+            ModelOptions options,
+            ExecutionPolicy policy,
+            int block,
+            int maxBlocks) {
+        Configuration config = described.configuration();
+        boolean lowerable =
+                org.beehive.jitllm.backend.tornado.lowering.LoweredPlanSelection.mayHandle(
+                        described.architecture(), described.weightType(), policy);
+        KeyValueReservation kv = keyValueReservation(described, options, lowerable);
+        if (kv.pooled() && !lowerable && kv.sessions() > 1) {
+            int poolLimitBlocks =
+                    KeyValueAddressing.largestPooledContext(
+                                    config.numberOfLayers(),
+                                    config.keyValueAddressingWidth(),
+                                    block,
+                                    kv.sessions())
+                            / block;
+            if (poolLimitBlocks < maxBlocks) {
+                int privateStart = poolLimitBlocks + 1;
+                if (fits(modelFile, privateStart * block, options, policy)) {
+                    return binarySearchFittingBlocks(
+                            modelFile, options, policy, block, privateStart, maxBlocks);
+                }
+                return binarySearchFittingBlocks(
+                        modelFile, options, policy, block, 1, Math.max(1, poolLimitBlocks));
+            }
+        }
+        return binarySearchFittingBlocks(modelFile, options, policy, block, 1, maxBlocks);
+    }
+
+    private static int binarySearchFittingBlocks(
+            Path modelFile,
+            ModelOptions options,
+            ExecutionPolicy policy,
+            int block,
+            int lo,
+            int hi) {
+        while (lo < hi) {
+            int mid = lo + (hi - lo + 1) / 2;
+            if (fits(modelFile, mid * block, options, policy)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return lo;
     }
 
     /** The predicted plan for this file and these options. Reads descriptors, not tensor data. */
@@ -113,23 +173,46 @@ final class MemoryPreflight {
             throws IOException {
         // The identity and configuration come from metadata: no tokenizer, tensor or weight is
         // built, on the host or the device. That is what makes this a *pre*flight.
-        ModelLoader.Description model = ModelLoader.describe(modelFile, contextLength);
+        return plan(
+                ModelLoader.describe(modelFile, contextLength),
+                modelFile,
+                options,
+                policy,
+                withWorkspace);
+    }
+
+    private static MemoryPlan plan(
+            ModelLoader.Description model,
+            Path modelFile,
+            ModelOptions options,
+            ExecutionPolicy policy,
+            boolean withWorkspace)
+            throws IOException {
         Configuration config = model.configuration();
+        DataType weightType = model.weightType();
         // Descriptors only. The loader owns the format types (Rule 4 permits it there and forbids
         // them here), and what comes back is a neutral footprint: every tensor at the size the
         // loader keeps it, which is the file's own.
         var weights = ModelLoader.weightFootprint(modelFile);
+        boolean lowerable =
+                org.beehive.jitllm.backend.tornado.lowering.LoweredPlanSelection.mayHandle(
+                        model.architecture(), weightType, policy);
+        KeyValueReservation kv = keyValueReservation(model, options, lowerable);
+        // Only lowered sessions over an attached shared pool share one compiled plan; pooled KV
+        // with lowering off still builds an independent legacy plan per open session.
+        boolean sharedPlan = kv.pooled() && lowerable;
         return TornadoMemoryModel.predict(
                 weights,
                 config,
                 policy,
                 TornadoDevices.current(),
                 configuredBudgetBytes(),
-                keyValueReservation(model, modelFile, options),
+                kv,
                 withWorkspace
-                        ? workspace(model, modelFile, options, policy)
+                        ? workspace(model, weightType, options, policy)
                         : java.util.Optional.empty(),
-                prepackScratchBytes(modelFile, model.architecture(), policy));
+                prepackScratchBytes(modelFile, model.architecture(), policy),
+                sharedPlan);
     }
 
     /**
@@ -148,16 +231,13 @@ final class MemoryPreflight {
     }
 
     private static KeyValueReservation keyValueReservation(
-            ModelLoader.Description model, Path modelFile, ModelOptions options) {
+            ModelLoader.Description model, ModelOptions options, boolean lowerable) {
         return new KeyValueReservation(
                 options.maxConcurrentSessions(),
                 DelegatingModel.attachesSharedPool(
                         model.configuration().supportsSharedKvStorage(),
                         options.storageOptions(),
-                        org.beehive.jitllm.backend.tornado.lowering.LoweredPlanSelection.mayHandle(
-                                model.architecture(),
-                                loadedWeightType(modelFile),
-                                options.executionPolicy())),
+                        lowerable),
                 KeyValueReservation.BLOCK_SIZE_TOKENS,
                 options.storageOptions().usesFp16KeyValueCache());
     }
@@ -167,10 +247,9 @@ final class MemoryPreflight {
                     org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace>
             workspace(
                     ModelLoader.Description model,
-                    Path modelFile,
+                    DataType weightType,
                     ModelOptions options,
                     ExecutionPolicy policy) {
-        var weightType = loadedWeightType(modelFile);
         if (weightType == null || policy.prefillBatchSize() <= 1) {
             return java.util.Optional.empty();
         }
@@ -196,21 +275,27 @@ final class MemoryPreflight {
             Path modelFile, int contextLength, ModelOptions options, ExecutionPolicy policy) {
         try {
             var model = ModelLoader.describe(modelFile, contextLength);
-            var workspace = workspace(model, modelFile, options, policy);
+            var workspace = workspace(model, model.weightType(), options, policy);
             if (workspace.isEmpty() || !workspace.get().hasResidencyChoice()) {
                 return policy;
             }
             if (policy.decodedProjections() != ExecutionPolicy.DecodedProjections.BACKEND) {
                 return policy;
             }
-            MemoryPlan others = plan(modelFile, contextLength, options, policy, false);
+            MemoryPlan others = plan(model, modelFile, options, policy, false);
+            boolean lowerable =
+                    org.beehive.jitllm.backend.tornado.lowering.LoweredPlanSelection.mayHandle(
+                            model.architecture(), model.weightType(), policy);
+            boolean sharedPlan =
+                    keyValueReservation(model, options, lowerable).pooled() && lowerable;
+            int planCopies = sharedPlan ? 1 : options.maxConcurrentSessions();
             boolean resident =
                     TornadoMemoryModel.residentDecodedProjections(
                             policy,
                             workspace.get(),
                             others.predictedBudgetBytes(),
                             configuredBudgetBytes(),
-                            options.maxConcurrentSessions());
+                            planCopies);
             return withDecodedProjections(
                     policy,
                     resident
@@ -225,23 +310,6 @@ final class MemoryPreflight {
     private static ExecutionPolicy withDecodedProjections(
             ExecutionPolicy policy, ExecutionPolicy.DecodedProjections decodedProjections) {
         return ExecutionPolicy.from(policy).decodedProjections(decodedProjections).build();
-    }
-
-    /**
-     * The weight type a load reports, when the file's type determines it: F16 and Q8_0 files report
-     * themselves. Any other reports its projections' first type other than Q8_0, which the file's
-     * type alone does not tell, so it is left unknown rather than guessed.
-     */
-    private static org.beehive.jitllm.runtime.tensor.DataType loadedWeightType(Path modelFile) {
-        try {
-            return switch (org.beehive.jitllm.format.GgufModelFacts.read(modelFile).quant()) {
-                case "F16" -> org.beehive.jitllm.runtime.tensor.DataType.F16;
-                case "Q8_0" -> org.beehive.jitllm.runtime.tensor.DataType.Q8_0;
-                default -> null;
-            };
-        } catch (IOException | RuntimeException unreadable) {
-            return null;
-        }
     }
 
     // @formatter:off
@@ -259,11 +327,36 @@ final class MemoryPreflight {
     static boolean fits(
             Path modelFile, int contextLength, ModelOptions options, ExecutionPolicy policy) {
         try {
-            MemoryPlan plan = plan(modelFile, contextLength, options, policy, true);
+            ModelLoader.Description described = ModelLoader.describe(modelFile, contextLength);
+            Configuration config = described.configuration();
+            if (policy.prefillBatchSize() > 1) {
+                int block = KeyValueReservation.BLOCK_SIZE_TOKENS;
+                int singleLimit = config.largestAddressablePrivateContext(block, 1);
+                int batchLimit =
+                        config.largestAddressablePrivateContext(block, policy.prefillBatchSize());
+                if (batchLimit < singleLimit && config.contextLength() > batchLimit) {
+                    return false;
+                }
+            }
+            MemoryPlan plan = plan(described, modelFile, options, policy, true);
             boolean exactOver =
                     plan.confidence() == MemoryPlan.Confidence.EXACT
                             && !plan.fitsConfiguredBudget();
-            return !exactOver && !plan.exceedsConfiguredBudgetAtLowerBound();
+            // Pooled KV bound into unshared legacy plans duplicates the full pool per plan on the
+            // device (guaranteed, not conservative upper-bound uncertainty); include those copies
+            // in lower-bound admission while keeping MemoryComponent.logicalBytes shared-once.
+            long guaranteedKvDuplication =
+                    plan.components().stream()
+                            .filter(c -> c.bufferClass() == BufferClass.KV_CACHE)
+                            .mapToLong(MemoryComponent::duplicationBytes)
+                            .sum();
+            boolean lowerBoundOver =
+                    plan.exceedsConfiguredBudgetAtLowerBound()
+                            || (plan.confidence() != MemoryPlan.Confidence.UNSUPPORTED
+                                    && plan.configuredBudgetBytes() > 0
+                                    && plan.logicalBytes() + guaranteedKvDuplication
+                                            > plan.configuredBudgetBytes());
+            return !exactOver && !lowerBoundOver;
         } catch (IOException | RuntimeException e) {
             return true;
         }

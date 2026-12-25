@@ -9,6 +9,7 @@ import org.beehive.jitllm.inference.sampler.Sampler;
 import org.beehive.jitllm.inference.state.MuseGlimmerState;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.inference.weights.Weights;
+import org.beehive.jitllm.inference.weights.tornado.TornadoWeights;
 import org.beehive.jitllm.model.AbstractModel;
 import org.beehive.jitllm.model.ModelType;
 import org.beehive.jitllm.model.format.ChatFormat;
@@ -64,12 +65,12 @@ public final class MuseGlimmer extends AbstractModel {
 
     @Override
     public State createNewState() {
-        return seeded(new MuseGlimmerState(configuration, -1));
+        return newState(-1, null);
     }
 
     @Override
     public State createNewState(int batchsize) {
-        return seeded(new MuseGlimmerState(configuration, batchsize));
+        return newState(batchsize, null);
     }
 
     @Override
@@ -77,7 +78,21 @@ public final class MuseGlimmer extends AbstractModel {
         if (lease == null || lease.storage() == null) {
             return createNewState();
         }
-        return seeded(new MuseGlimmerState(configuration, -1, lease));
+        throw new UnsupportedOperationException(
+                "muse-glimmer's split sliding/global key/value layout does not support pooled"
+                        + " KvLease storage");
+    }
+
+    /**
+     * A session's state, told whether it is being built for a device so GPU runs do not allocate
+     * multi-gigabyte host key/value arrays and CPU runs do not allocate device arrays.
+     */
+    private State newState(int batchsize, org.beehive.jitllm.runtime.kv.KvLease lease) {
+        boolean device = weights instanceof TornadoWeights;
+        State state =
+                MuseGlimmerState.withDeviceArrays(
+                        device, () -> new MuseGlimmerState(configuration, batchsize, lease));
+        return seeded(state);
     }
 
     /** Seeded with the beginning-of-text token, which every prompt starts with. */

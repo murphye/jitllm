@@ -61,11 +61,17 @@ public final class MuseGlimmerActivation implements ActivationTaskGraph {
         KernelContext context = new KernelContext();
         TaskGraph g = new TaskGraph(name);
         if (lastPrefillGraph != null) {
-            g.consumeFromDevice(
-                    lastPrefillGraph,
-                    ws.wrapKeyCacheFP16,
-                    ws.wrapValueCacheFP16,
-                    ws.wrapBlockTable);
+            if (config.slidingWindowLayerCount() > 0) {
+                g.consumeFromDevice(
+                        GraphNames.batchPrefillLayer(config.lastSlidingWindowLayer()),
+                        ws.wrapSlidingKeyCacheFP16,
+                        ws.wrapSlidingValueCacheFP16,
+                        ws.wrapSlidingBlockTable);
+            }
+            if (config.globalLayerCount() > 0) {
+                g.consumeFromDevice(
+                        GraphNames.batchPrefillLayer(config.lastGlobalLayer()), ws.wrapBlockTable);
+            }
         }
         g.transferToDevice(DataTransferMode.EVERY_EXECUTION, ws.embeddingX);
         decode(g, context, embedding, ws.embeddingX, ws.wrapX);
@@ -79,7 +85,15 @@ public final class MuseGlimmerActivation implements ActivationTaskGraph {
                 config.rmsNormEps());
         g.persistOnDevice(ws.wrapX);
         if (lastPrefillGraph != null) {
-            g.persistOnDevice(ws.wrapKeyCacheFP16, ws.wrapValueCacheFP16, ws.wrapBlockTable);
+            if (config.slidingWindowLayerCount() > 0) {
+                g.persistOnDevice(
+                        ws.wrapSlidingKeyCacheFP16,
+                        ws.wrapSlidingValueCacheFP16,
+                        ws.wrapSlidingBlockTable);
+            }
+            if (config.globalLayerCount() > 0) {
+                g.persistOnDevice(ws.wrapBlockTable);
+            }
         }
         this.graph = g.snapshot();
     }

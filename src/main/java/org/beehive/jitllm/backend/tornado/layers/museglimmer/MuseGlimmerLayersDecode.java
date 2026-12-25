@@ -50,12 +50,26 @@ public final class MuseGlimmerLayersDecode extends MuseGlimmerLayers {
     }
 
     @Override
-    protected void bindCache(TaskGraph graph) {
+    protected void bindFirstSlidingCache(TaskGraph graph) {
         var ws = state.workspace;
         graph.consumeFromDevice(
                 GraphNames.DECODE_ACTIVATION,
-                ws.wrapKeyCacheFP16,
-                ws.wrapValueCacheFP16,
-                ws.wrapBlockTable);
+                ws.wrapSlidingKeyCacheFP16,
+                ws.wrapSlidingValueCacheFP16,
+                ws.wrapSlidingBlockTable);
+    }
+
+    @Override
+    protected void bindFirstGlobalBlockTable(TaskGraph graph) {
+        graph.consumeFromDevice(GraphNames.DECODE_ACTIVATION, state.workspace.wrapBlockTable);
+    }
+
+    @Override
+    protected void bindGlobalLayerCache(TaskGraph graph, int l, int globalIndex) {
+        var ws = state.workspace;
+        graph.consumeFromDevice(
+                GraphNames.batchPrefillLayer(l),
+                ws.wrapGlobalKeyCachesFP16[globalIndex],
+                ws.wrapGlobalValueCachesFP16[globalIndex]);
     }
 }

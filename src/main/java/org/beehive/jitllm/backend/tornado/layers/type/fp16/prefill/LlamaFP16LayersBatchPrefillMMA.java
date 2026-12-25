@@ -52,9 +52,9 @@ import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
-import uk.ac.manchester.tornado.api.WorkerGrid;
 import uk.ac.manchester.tornado.api.WorkerGrid1D;
 import uk.ac.manchester.tornado.api.WorkerGrid2D;
+import uk.ac.manchester.tornado.api.WorkerGrid;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
 
 /**
@@ -294,11 +294,17 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
         TaskGraph batchPrefillLayer = family.taskGraph(graphName);
 
         Object keyCache =
-                useFp16KVCache() ? state.workspace.wrapKeyCacheFP16 : state.workspace.wrapKeyCache;
+                usesSharedFlatKvCache()
+                        ? (useFp16KVCache()
+                                ? state.workspace.wrapKeyCacheFP16
+                                : state.workspace.wrapKeyCache)
+                        : null;
         Object valueCache =
-                useFp16KVCache()
-                        ? state.workspace.wrapValueCacheFP16
-                        : state.workspace.wrapValueCache;
+                usesSharedFlatKvCache()
+                        ? (useFp16KVCache()
+                                ? state.workspace.wrapValueCacheFP16
+                                : state.workspace.wrapValueCache)
+                        : null;
 
         // ── Data Transfers ─────────────────────────────────────────────────────
         if (layerIndex == firstLayer) {
@@ -313,14 +319,16 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
                     state.workspace.ffnScaleBatch,
                     state.workspace.wrapXbFP16Batch,
                     state.workspace.qkvResultBatch,
-                    keyCache,
-                    valueCache,
                     state.workspace.normedXFFNFP16,
                     state.workspace.gateUpResultBatch,
                     state.workspace.attnOutFP16,
                     state.workspace.woOut,
                     state.workspace.wrapHbFP16Batch,
                     state.workspace.w2Out);
+            if (usesSharedFlatKvCache()) {
+                batchPrefillLayer.transferToDevice(
+                        DataTransferMode.FIRST_EXECUTION, keyCache, valueCache);
+            }
             batchPrefillLayer.transferToDevice(DataTransferMode.FIRST_EXECUTION, plan.buffers());
             if (tcAttention != null) {
                 batchPrefillLayer.transferToDevice(
@@ -344,29 +352,34 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
                     state.workspace.ffnScaleBatch,
                     state.workspace.wrapXbFP16Batch,
                     state.workspace.qkvResultBatch,
-                    keyCache,
-                    valueCache,
                     state.workspace.normedXFFNFP16,
                     state.workspace.gateUpResultBatch,
                     state.workspace.attnOutFP16,
                     state.workspace.woOut,
                     state.workspace.wrapHbFP16Batch,
                     state.workspace.w2Out);
+            if (usesSharedFlatKvCache()) {
+                batchPrefillLayer.consumeFromDevice(pred, keyCache, valueCache);
+            }
             batchPrefillLayer.consumeFromDevice(pred, plan.buffers());
             if (tcAttention != null) {
                 batchPrefillLayer.consumeFromDevice(pred, tcAttention.buffers());
             }
         }
 
-        if (layerIndex == firstLayer) {
-            // EVERY_EXECUTION, not once: acquiring or releasing a lease rewrites the table,
-            // and a stale block index is still a valid index, so a table uploaded once leaves
-            // the kernels reading a mapping that no longer exists, silently.
-            batchPrefillLayer.transferToDevice(
-                    DataTransferMode.EVERY_EXECUTION, state.workspace.wrapBlockTable);
+        if (usesSharedFlatKvCache()) {
+            if (layerIndex == firstLayer) {
+                // EVERY_EXECUTION, not once: acquiring or releasing a lease rewrites the table,
+                // and a stale block index is still a valid index, so a table uploaded once leaves
+                // the kernels reading a mapping that no longer exists, silently.
+                batchPrefillLayer.transferToDevice(
+                        DataTransferMode.EVERY_EXECUTION, state.workspace.wrapBlockTable);
+            } else {
+                batchPrefillLayer.consumeFromDevice(
+                        family.batchPrefillLayer(layerIndex - 1), state.workspace.wrapBlockTable);
+            }
         } else {
-            batchPrefillLayer.consumeFromDevice(
-                    family.batchPrefillLayer(layerIndex - 1), state.workspace.wrapBlockTable);
+            bindLayerKvCache(batchPrefillLayer, layerIndex);
         }
 
         // Per-layer weights: upload once
@@ -433,8 +446,7 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
             }
 
             if (tcAttention != null) {
-                tcAttention.appendTasks(
-                        batchPrefillLayer, context, kvLayer, "", attentionWindow(layerIndex));
+                appendTensorCoreAttention(batchPrefillLayer, layerIndex, kvLayer);
             } else {
                 batchPrefillLayer.task(
                         "batch_attention",
@@ -527,7 +539,12 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
 
         // Persist wrapXBatch for the next layer, and KV cache so the decode
         // layers can consume it via the activation graph pass-through.
-        batchPrefillLayer.persistOnDevice(state.workspace.wrapXBatch, keyCache, valueCache);
+        if (usesSharedFlatKvCache()) {
+            batchPrefillLayer.persistOnDevice(state.workspace.wrapXBatch, keyCache, valueCache);
+        } else {
+            batchPrefillLayer.persistOnDevice(state.workspace.wrapXBatch);
+            persistLayerKvCache(batchPrefillLayer, layerIndex);
+        }
 
         return batchPrefillLayer;
     }
@@ -640,6 +657,37 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
     /** The positions layer {@code layerIndex} attends to, or 0 for the whole context. */
     protected int attentionWindow(int layerIndex) {
         return 0;
+    }
+
+    /**
+     * Whether every layer shares {@code wrapKeyCache(FP16)}/{@code wrapValueCache(FP16)} and {@code
+     * wrapBlockTable}. A family with split sliding/per-layer global caches returns {@code false}
+     * and overrides {@link #bindLayerKvCache}, {@link #persistLayerKvCache} and {@link
+     * #appendTensorCoreAttention}.
+     */
+    protected boolean usesSharedFlatKvCache() {
+        return true;
+    }
+
+    /** Binds the key/value cache and block table of {@code layerIndex} when split. */
+    protected void bindLayerKvCache(TaskGraph batchPrefillLayer, int layerIndex) {}
+
+    /** Persists the key/value cache and block table of {@code layerIndex} when split. */
+    protected void persistLayerKvCache(TaskGraph batchPrefillLayer, int layerIndex) {}
+
+    /** Appends tensor-core attention tasks for {@code layerIndex}. */
+    protected void appendTensorCoreAttention(
+            TaskGraph batchPrefillLayer, int layerIndex, int kvLayer) {
+        tcAttention.appendTasks(
+                batchPrefillLayer, context, kvLayer, "", attentionWindow(layerIndex));
+    }
+
+    /**
+     * The tensor-core attention helper for subclasses overriding {@link
+     * #appendTensorCoreAttention}.
+     */
+    protected final TensorCoreBatchAttention tensorCoreAttention() {
+        return tcAttention;
     }
 
     /** Tasks a family runs on {@code attnOutFP16} before the attention output projection. */

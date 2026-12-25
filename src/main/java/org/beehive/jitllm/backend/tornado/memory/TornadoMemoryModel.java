@@ -28,6 +28,7 @@ import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.backend.Device;
 import org.beehive.jitllm.runtime.memory.BufferClass;
+import org.beehive.jitllm.runtime.memory.KeyValueAddressing;
 import org.beehive.jitllm.runtime.memory.KeyValueReservation;
 import org.beehive.jitllm.runtime.memory.MemoryComponent;
 import org.beehive.jitllm.runtime.memory.MemoryPlan;
@@ -195,10 +196,67 @@ public final class TornadoMemoryModel {
             KeyValueReservation keyValue,
             java.util.Optional<BatchPrefillWorkspace> prefill,
             long prepackScratchBytes) {
+        return predict(
+                weights,
+                config,
+                policy,
+                device,
+                configuredBudgetBytes,
+                keyValue,
+                prefill,
+                prepackScratchBytes,
+                false);
+    }
+
+    /**
+     * {@link #predict(WeightFootprint, Configuration, ExecutionPolicy, Device, long,
+     * KeyValueReservation, java.util.Optional, long)} with an explicit plan-sharing flag.
+     *
+     * <p>A shared key/value pool does not always mean a shared execution plan (for example, {@code
+     * -Djitllm.kv.sharedPool=true} with lowering disabled pools KV storage while still building an
+     * independent legacy plan per session, duplicating both weights and the pool on device). {@code
+     * sharedPlan} states whether sessions share one lowered {@code TornadoVMMasterPlan} or each
+     * allocate their own; sharing requires a pooled KV reservation.
+     */
+    public static MemoryPlan predict(
+            WeightFootprint weights,
+            Configuration config,
+            ExecutionPolicy policy,
+            Device device,
+            long configuredBudgetBytes,
+            KeyValueReservation keyValue,
+            java.util.Optional<BatchPrefillWorkspace> prefill,
+            long prepackScratchBytes,
+            boolean sharedPlan) {
         int layoutFamilies = layerGraphFamilies(policy, config.numberOfLayers());
         // How many of those families upload the weights, which is what costs memory. A family
         // that consumes another's copy costs graphs and not gigabytes.
         int families = config.weightBindingFamilies(layoutFamilies);
+        // When a requested pool exceeds int-indexed array capacity, TornadoKvStore rejects it and
+        // DelegatingModel.attachStorage falls back to private per-session caches (precluding a
+        // lowered shared plan). Resolve that deterministic fallback here before charging copies.
+        KeyValueReservation effectiveKv = keyValue;
+        if (keyValue.pooled()
+                && config.contextLength()
+                        > KeyValueAddressing.largestPooledContext(
+                                config.numberOfLayers(),
+                                config.keyValueAddressingWidth(),
+                                keyValue.blockSizeTokens(),
+                                keyValue.sessions())) {
+            effectiveKv =
+                    new KeyValueReservation(
+                            keyValue.sessions(),
+                            false,
+                            keyValue.blockSizeTokens(),
+                            keyValue.fp16());
+        }
+        // Lowered sessions over a shared pool share one compiled plan and device state; legacy
+        // sessions each build an independent TornadoVMMasterPlan and State (measured in
+        // LoweredSharingScalingDeviceCheck and docs/architecture/memory-and-concurrency.md),
+        // duplicating both weights and even a pooled KV store per plan. Charge independent plan
+        // allocations in logicalBytes so conservative lower-bound admission stays accurate.
+        boolean effectiveSharedPlan = sharedPlan && effectiveKv.pooled();
+        int planCopies = effectiveSharedPlan ? 1 : effectiveKv.sessions();
         List<MemoryComponent> components = new ArrayList<>();
 
         // ── weights, classified by whether a layer graph binds them ──────────
@@ -206,41 +264,55 @@ public final class TornadoMemoryModel {
         long global = weights.globalBytes();
         components.add(
                 new MemoryComponent(
-                        "weights (per-layer)",
+                        planCopies == 1
+                                ? "weights (per-layer)"
+                                : "weights (per-layer, " + planCopies + " private plans)",
                         BufferClass.WEIGHTS_PER_LAYER,
-                        perLayer,
+                        perLayer * planCopies,
                         families,
                         0L));
         // Global weights include the tied embedding/output pair. Llama-3.2-1B ties them and the two
         // wrappers share ONE segment — verified by segment address — so this counts the storage
-        // once, which is what the descriptor set already does.
+        // once per plan, which is what the descriptor set already does.
         components.add(
                 new MemoryComponent(
-                        "weights (embeddings, output, RoPE)",
+                        planCopies == 1
+                                ? "weights (embeddings, output, RoPE)"
+                                : "weights (embeddings, output, RoPE; "
+                                        + planCopies
+                                        + " private plans)",
                         BufferClass.WEIGHTS_GLOBAL,
-                        global,
+                        global * planCopies,
                         1,
                         0L));
 
         // ── key/value cache ──────────────────────────────────────────────────
         // The layers that actually hold key/value entries, which is every layer for every family
         // but qwen35 — where it is one in four, and the layer count would predict four times the
-        // store that is allocated. Gemma 4's layers differ in width and some share a cache, so the
-        // configuration states what one position stores across them.
+        // store that is allocated. Gemma 4's layers differ in width and some share a cache, and
+        // Muse Glimmer keeps its sliding-window layers in a bounded ring buffer beside per-layer
+        // global arrays, so the configuration states the total key/value elements allocated.
         // Block-rounded, and for a shared pool sized for every session plus its scratch block:
         // the pool is what the device holds, and it is reserved whether or not the sessions open.
-        long kvElements =
-                keyValue.elementsPerArray(config.contextLength(), 1, 1)
-                        * config.keyValueElementsPerPosition();
+        long kvElements = config.keyValueElements(effectiveKv, policy.prefillBatchSize());
         // FP16 KV is a storage choice, so it must be read rather than assumed FP32 — assuming
         // FP32 would over-predict a configured FP16 cache by exactly its own size.
-        int kvElementBytes = keyValue.bytesPerElement();
+        int kvElementBytes = effectiveKv.bytesPerElement();
+        // Private caches are distinct per-session arrays (logicalBytes scales with sessions,
+        // multiplicity 1). A pooled store is one shared host allocation bound into planCopies
+        // allocation domains, so logical storage is counted once with multiplicity planCopies
+        // (1 for a lowered shared plan, sessions for unshared legacy plans).
+        long kvLogicalBytes =
+                effectiveKv.pooled()
+                        ? kvElements * 2L * kvElementBytes
+                        : kvElements * 2L * kvElementBytes * planCopies;
+        int kvMultiplicity = effectiveKv.pooled() ? planCopies : 1;
         components.add(
                 new MemoryComponent(
-                        keyValueComponentName(keyValue),
+                        keyValueComponentName(effectiveKv, effectiveSharedPlan),
                         BufferClass.KV_CACHE,
-                        kvElements * 2L * kvElementBytes,
-                        1,
+                        kvLogicalBytes,
+                        kvMultiplicity,
                         0L));
 
         // ── fixed activation and attention workspace ─────────────────────────
@@ -248,7 +320,7 @@ public final class TornadoMemoryModel {
                 new MemoryComponent(
                         "activation workspace",
                         BufferClass.ACTIVATION_WORKSPACE,
-                        activationWorkspaceBytes(config),
+                        activationWorkspaceBytes(config) * planCopies,
                         1,
                         0L));
 
@@ -261,22 +333,21 @@ public final class TornadoMemoryModel {
                     new MemoryComponent(
                             "recurrent state",
                             BufferClass.ACTIVATION_WORKSPACE,
-                            config.recurrentStateBytes(),
+                            config.recurrentStateBytes() * planCopies,
                             1,
                             0L));
         }
 
         // ── the prepack scratch, for a plan that prepacks its projections ────
-        // One per session, because each session's plan appends its own prepacking graphs; the
-        // scratch
-        // and the flag that makes a second prepack a no-op stay on the device with the plan.
+        // One per plan, because each plan appends its own prepacking graphs; the scratch and the
+        // flag that makes a second prepack a no-op stay on the device with the plan.
         if (prepackScratchBytes > 0) {
             components.add(
                     new MemoryComponent(
                             "weight prepack scratch",
                             BufferClass.ACTIVATION_WORKSPACE,
                             prepackScratchBytes + Integer.BYTES,
-                            keyValue.sessions(),
+                            planCopies,
                             0L));
         }
 
@@ -286,9 +357,10 @@ public final class TornadoMemoryModel {
                     new MemoryComponent(
                             "batch staging",
                             BufferClass.BATCH_STAGING,
-                            batchStagingBytes(config, policy.prefillBatchSize())
-                                    + config.additionalBatchWorkspaceBytes(
-                                            policy.prefillBatchSize()),
+                            (batchStagingBytes(config, policy.prefillBatchSize())
+                                            + config.additionalBatchWorkspaceBytes(
+                                                    policy.prefillBatchSize()))
+                                    * planCopies,
                             1,
                             0L));
         }
@@ -314,7 +386,7 @@ public final class TornadoMemoryModel {
                     new MemoryComponent(
                             "fused attention staging (native prefill)",
                             BufferClass.BATCH_STAGING,
-                            staging,
+                            staging * planCopies,
                             1,
                             0L));
         }
@@ -322,16 +394,20 @@ public final class TornadoMemoryModel {
         // ── control and result carriers ──────────────────────────────────────
         components.add(
                 new MemoryComponent(
-                        "control carriers", BufferClass.CONTROL, 4L * Integer.BYTES * 8, 1, 0L));
+                        "control carriers",
+                        BufferClass.CONTROL,
+                        4L * Integer.BYTES * 8 * planCopies,
+                        1,
+                        0L));
         components.add(
                 new MemoryComponent(
                         "logits and sampling",
                         BufferClass.RESULT,
-                        (long) config.vocabularySize() * Float.BYTES + Integer.BYTES,
+                        ((long) config.vocabularySize() * Float.BYTES + Integer.BYTES) * planCopies,
                         1,
                         0L));
 
-        // ── what the family's batched prefill layers add, per session ────────
+        // ── what the family's batched prefill layers add, per plan ───────────
         // Tensor-core attention operands, split-K partial products and the FP16 projections a
         // Q8_0 (or native F16) prefill decodes: a resident copy of every one, or one scratch
         // decoded again for each chunk, whichever the residency resolves to.
@@ -345,11 +421,7 @@ public final class TornadoMemoryModel {
             }
             boolean resident =
                     residentDecodedProjections(
-                            policy,
-                            workspace.get(),
-                            others,
-                            configuredBudgetBytes,
-                            keyValue.sessions());
+                            policy, workspace.get(), others, configuredBudgetBytes, planCopies);
             BatchPrefillWorkspace ws = workspace.get();
             components.add(
                     new MemoryComponent(
@@ -362,7 +434,7 @@ public final class TornadoMemoryModel {
                                     : "batched prefill workspace",
                             BufferClass.BATCH_STAGING,
                             ws.bytes(resident),
-                            keyValue.sessions(),
+                            planCopies,
                             0L));
         }
 
@@ -403,30 +475,41 @@ public final class TornadoMemoryModel {
                         + "; context "
                         + config.contextLength()
                         + "; kv "
-                        + (keyValue.fp16() ? "FP16" : "FP32")
-                        + keyValueAssumption(keyValue)
+                        + (effectiveKv.fp16() ? "FP16" : "FP32")
+                        + keyValueAssumption(effectiveKv, effectiveSharedPlan)
                         + (staging > 0 ? "; native prefill" : ""));
     }
 
-    private static String keyValueComponentName(KeyValueReservation keyValue) {
+    private static String keyValueComponentName(
+            KeyValueReservation keyValue, boolean effectiveSharedPlan) {
         if (keyValue.pooled()) {
-            return "key/value pool ("
-                    + keyValue.sessions()
-                    + (keyValue.sessions() == 1 ? " session" : " sessions")
-                    + ", reserved at load)";
+            String base =
+                    "key/value pool ("
+                            + keyValue.sessions()
+                            + (keyValue.sessions() == 1 ? " session" : " sessions")
+                            + ", reserved at load)";
+            return effectiveSharedPlan || keyValue.sessions() == 1
+                    ? base
+                    : base + " x" + keyValue.sessions() + " legacy plans";
         }
-        return keyValue.sessions() == 1 ? "key/value cache" : "key/value cache (per session)";
+        return keyValue.sessions() == 1
+                ? "key/value cache"
+                : "key/value cache (" + keyValue.sessions() + " private sessions)";
     }
 
-    private static String keyValueAssumption(KeyValueReservation keyValue) {
+    private static String keyValueAssumption(
+            KeyValueReservation keyValue, boolean effectiveSharedPlan) {
         if (keyValue.pooled()) {
-            return " pool for " + keyValue.sessions() + " session(s)";
+            String pool = " pool for " + keyValue.sessions() + " session(s)";
+            return effectiveSharedPlan || keyValue.sessions() == 1
+                    ? pool
+                    : pool + "; copied across " + keyValue.sessions() + " legacy plans";
         }
         return keyValue.sessions() == 1
                 ? ""
-                : " per session; each of up to "
+                : "; "
                         + keyValue.sessions()
-                        + " open sessions allocates its own session state";
+                        + " independent private sessions (each allocates its own plan and state)";
     }
 
     /**
@@ -446,7 +529,10 @@ public final class TornadoMemoryModel {
         // partial numerators of headSize plus nSplits maxima and sums. The term below counted the
         // second as another copy of the first; at a wide head and a short context the split
         // scratch is the larger, so it is now sized from what is actually allocated.
-        long scalarAttention = (long) config.numberOfHeads() * config.contextLength();
+        long scalarAttention =
+                config.usesScalarAttentionWorkspace()
+                        ? (long) config.numberOfHeads() * config.contextLength()
+                        : 0L;
         long splitKvAttention =
                 (long) config.numberOfHeads() * State.SPLIT_KV * (config.widestHeadSize() + 2L);
         long floats =

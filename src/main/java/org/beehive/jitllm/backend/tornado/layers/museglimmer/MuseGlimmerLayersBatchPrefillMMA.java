@@ -20,6 +20,8 @@ package org.beehive.jitllm.backend.tornado.layers.museglimmer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.beehive.jitllm.backend.tornado.dflash.DFlash2Kernels;
+import org.beehive.jitllm.backend.tornado.dflash.DFlash2Workspace;
 import org.beehive.jitllm.backend.tornado.kernels.MuseGlimmerKernels;
 import org.beehive.jitllm.backend.tornado.layers.LlamaPrefillRegions;
 import org.beehive.jitllm.backend.tornado.layers.TensorCoreBatchAttention;
@@ -314,6 +316,31 @@ public final class MuseGlimmerLayersBatchPrefillMMA extends LlamaFP16LayersBatch
             graph.consumeFromDevice(
                     family.batchPrefillLayer(l - 1), state.workspace.wrapAttnGateBatch);
         }
+        DFlash2Workspace dflash = state.workspace.dflash2;
+        if (dflash != null) {
+            int tapSlot = dflash.config.targetLayerSlot(l);
+            if (tapSlot >= 0) {
+                if (tapSlot == 0) {
+                    graph.transferToDevice(
+                            DataTransferMode.FIRST_EXECUTION, dflash.prefillFeatures);
+                } else {
+                    int prevTapLayer = dflash.config.targetLayers()[tapSlot - 1];
+                    graph.consumeFromDevice(
+                            family.batchPrefillLayer(prevTapLayer), dflash.prefillFeatures);
+                }
+                graph.task(
+                        "dflash_tap",
+                        DFlash2Kernels::copyLayerFeatures,
+                        context,
+                        state.workspace.wrapXBatch,
+                        dflash.prefillFeatures,
+                        state.workspace.batchStartPosHolder,
+                        config.dim(),
+                        dflash.config.targetLayerCount(),
+                        tapSlot);
+                graph.persistOnDevice(dflash.prefillFeatures);
+            }
+        }
     }
 
     @Override
@@ -424,6 +451,13 @@ public final class MuseGlimmerLayersBatchPrefillMMA extends LlamaFP16LayersBatch
         WorkerGrid rows = WorkerGridFactory.genericWorker(batchSize * norm, norm);
         if (l == 0) {
             scheduler.addWorkerGrid(p + "batch_embedding_norm", rows);
+        }
+        DFlash2Workspace dflash = state.workspace.dflash2;
+        if (dflash != null && dflash.config.targetLayerSlot(l) >= 0) {
+            int elems = batchSize * config.dim();
+            int local = DFlash2Kernels.NORM_LOCAL;
+            int global = ((elems + local - 1) / local) * local;
+            scheduler.addWorkerGrid(p + "dflash_tap", WorkerGridFactory.genericWorker(global, local));
         }
         scheduler.addWorkerGrid(
                 p + "batch_rope_kv",

@@ -1,0 +1,719 @@
+/*
+ * Copyright (c) 2024-2026, APT Group, Department of Computer Science,
+ * The University of Manchester.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+package org.beehive.jitllm.backend.tornado.dflash;
+
+import java.lang.foreign.MemorySegment;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+import java.util.SplittableRandom;
+import java.util.function.IntConsumer;
+import org.beehive.jitllm.auxiliary.RunMetrics;
+import org.beehive.jitllm.backend.tornado.TornadoBatchPrefillPass;
+import org.beehive.jitllm.backend.tornado.TornadoVMMasterPlanBatchPrefillDecode;
+import org.beehive.jitllm.inference.CancellableTokenConsumer;
+import org.beehive.jitllm.inference.GenerationCursor;
+import org.beehive.jitllm.inference.PromptIngestion;
+import org.beehive.jitllm.inference.sampler.Sampler;
+import org.beehive.jitllm.inference.speculative.dflash.DFlash2Configuration;
+import org.beehive.jitllm.inference.speculative.dflash.DFlash2Selector;
+import org.beehive.jitllm.inference.speculative.dflash.DFlash2Stats;
+import org.beehive.jitllm.inference.speculative.dflash.SpeculativeVerifier;
+import org.beehive.jitllm.inference.state.MuseGlimmerState;
+import org.beehive.jitllm.inference.weights.tornado.MuseGlimmerTornadoWeights;
+import org.beehive.jitllm.model.museglimmer.MuseGlimmer;
+import org.beehive.jitllm.model.museglimmer.MuseGlimmerConfiguration;
+import org.beehive.jitllm.tensor.standard.FloatTensor;
+import org.beehive.jitllm.tensor.standard.Q4_0FloatTensor;
+import org.beehive.jitllm.tensor.standard.Q4_1FloatTensor;
+import org.beehive.jitllm.tensor.standard.Q4_KFloatTensor;
+import org.beehive.jitllm.tensor.standard.Q5_0FloatTensor;
+import org.beehive.jitllm.tensor.standard.Q5_KFloatTensor;
+import org.beehive.jitllm.tensor.standard.Q6_KFloatTensor;
+import org.beehive.jitllm.tensor.standard.Q8_0FloatTensor;
+import org.beehive.jitllm.tokenizer.Tokenizer;
+import uk.ac.manchester.tornado.api.DataRange;
+import uk.ac.manchester.tornado.api.TornadoExecutionResult;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+
+/**
+ * Orchestrates experimental GPU DFlash2 block-diffusion speculative decoding for Meta Muse Glimmer
+ * 1.5 30B over a {@link TornadoVMMasterPlanBatchPrefillDecode}.
+ */
+public final class MuseGlimmerDFlash2Runner {
+
+    private static final System.Logger LOGGER =
+            System.getLogger(MuseGlimmerDFlash2Runner.class.getName());
+
+    private static final boolean IGNORE_EOS = Boolean.getBoolean("jitllm.bench.ignoreEos");
+
+    private MuseGlimmerDFlash2Runner() {}
+
+    /**
+     * Whether {@code sampler} is supported for exact lossless DFlash2 verification (greedy argmax
+     * or plain temperature/top-p sampling). Stateful penalty samplers and custom callbacks fall
+     * back cleanly to non-speculative single-token decode.
+     */
+    public static boolean supportsSampler(Sampler sampler) {
+        return sampler == Sampler.TENSOR_ARGMAX
+                || sampler instanceof Sampler.TemperatureTopPSampler;
+    }
+
+    /**
+     * Runs batched target prefill (capturing target layer features for the draft sliding window),
+     * emits the first token from the final prompt position, then executes DFlash2 draft + parallel
+     * target verify + lossless acceptance rounds until stop/budget/cancellation.
+     */
+    public static List<Integer> generate(
+            MuseGlimmer model,
+            MuseGlimmerState state,
+            GenerationCursor cursor,
+            int startPosition,
+            List<Integer> promptTokens,
+            Set<Integer> stopTokens,
+            int maxTokens,
+            Sampler sampler,
+            boolean echo,
+            IntConsumer onTokenGenerated,
+            TornadoVMMasterPlanBatchPrefillDecode plan) {
+        long startNanos = System.nanoTime();
+        MuseGlimmerConfiguration targetCfg = model.configuration();
+        MuseGlimmerTornadoWeights targetWeights = (MuseGlimmerTornadoWeights) model.weights();
+        DFlash2Workspace dflash = state.workspace.dflash2;
+        DFlash2Configuration dCfg = dflash.config;
+        MuseGlimmerDFlash2Graphs graphs = plan.dflash2Graphs();
+
+        int actualMaxTokens =
+                (maxTokens < 0 || targetCfg.contextLength() < maxTokens)
+                        ? targetCfg.contextLength()
+                        : maxTokens;
+        int batchSize = state.executionPolicy().prefillBatchSize();
+        int promptSize = promptTokens.size();
+        int generatedTokenBudget = Math.max(0, actualMaxTokens - startPosition - promptSize);
+
+        List<Integer> generatedTokens = new ArrayList<>();
+        PromptIngestion ingestion = PromptIngestion.of(cursor.seed(), promptTokens, startPosition);
+        int currentToken = ingestion.firstToken();
+        int pos = startPosition;
+
+        // Reconcile draft KV ring state with startPosition (fresh turn, continuation, or rewind).
+        reconcileDraftKvWindow(dflash, startPosition);
+
+        FloatTensor embTable = wrapEmbeddingTensor(targetWeights);
+        ensureMaskEmbedding(dflash, embTable, targetCfg.dim());
+
+        // ── 1. Target batched prefill + draft KV injection of sliding-window tail ──
+        boolean seedIsPromptHead = ingestion.firstIndex() == 1;
+        int prefillTokenCount = seedIsPromptHead ? Math.max(0, promptSize - 1) : promptSize;
+        int[] prefillSeq = new int[prefillTokenCount];
+        if (seedIsPromptHead) {
+            for (int i = 0; i < prefillTokenCount; i++) {
+                prefillSeq[i] = promptTokens.get(i);
+            }
+        } else if (prefillTokenCount > 0) {
+            prefillSeq[0] = currentToken;
+            for (int i = 1; i < promptSize; i++) {
+                prefillSeq[i] = promptTokens.get(i - 1);
+            }
+        }
+
+        int prefillCount = Math.max(0, Math.min(prefillTokenCount, actualMaxTokens - pos));
+        int swa = dCfg.slidingWindow();
+        int prefillEndPos = pos + prefillCount; // exclusive
+        int injectCutoffPos = swa > 0 ? Math.max(pos, prefillEndPos - swa) : pos;
+
+        for (int off = 0; off < prefillCount; off += batchSize) {
+            int size = Math.min(batchSize, prefillCount - off);
+            if (off > 0) {
+                plan.awaitBatchPrefill();
+            }
+            int chunkStartPos = pos + off;
+            int[] chunk = Arrays.copyOfRange(prefillSeq, off, off + size);
+            TornadoBatchPrefillPass.batchPrefill(model, state, chunk, chunkStartPos, size, plan);
+            plan.awaitBatchPrefill();
+
+            // Inject the portion of this prefill chunk that falls inside the draft sliding window.
+            int chunkEndPos = chunkStartPos + size;
+            if (chunkEndPos > injectCutoffPos) {
+                int startRow = Math.max(0, injectCutoffPos - chunkStartPos);
+                int toInject = size - startRow;
+                injectFromPrefill(plan, graphs, dflash, chunkStartPos + startRow, startRow, toInject);
+                if (dflash.draftInjectedUpTo < chunkStartPos + startRow) {
+                    dflash.draftValidFrom = chunkStartPos + startRow;
+                }
+                dflash.draftInjectedUpTo = chunkEndPos;
+            }
+        }
+
+        if (echo) {
+            StringBuilder sb = new StringBuilder();
+            for (int b = 0; b < prefillCount; b++) {
+                int echoed = promptTokens.get(Math.min(b, promptSize - 1));
+                sb.append(
+                        Tokenizer.replaceControlCharacters(
+                                model.tokenizer().decode(List.of(echoed))));
+            }
+            LOGGER.log(System.Logger.Level.DEBUG, sb.toString());
+        }
+
+        if (promptSize > 0) {
+            currentToken = promptTokens.get(promptSize - 1);
+        }
+        pos = startPosition + prefillTokenCount;
+        cursor.advance(currentToken);
+
+        long decodeStartNanos = System.nanoTime();
+        DFlash2Stats stats = new DFlash2Stats();
+
+        boolean greedy = sampler == Sampler.TENSOR_ARGMAX;
+        float temperature = 0.0f;
+        float topP = 0.0f;
+        SplittableRandom rng = null;
+        if (!greedy) {
+            Sampler.TemperatureTopPSampler ts = (Sampler.TemperatureTopPSampler) sampler;
+            temperature = ts.temperature();
+            topP = ts.topP();
+            rng = new SplittableRandom(ts.seed());
+        }
+
+        int vocabSize = targetCfg.vocabularySize();
+        int dim = targetCfg.dim();
+        int configuredDraft = dCfg.configuredDraftTokens();
+
+        // ── 2. First generated token via 1-row target verify (also captures last prompt tap) ──
+        if (pos < actualMaxTokens && generatedTokens.size() < generatedTokenBudget) {
+            int[] singleTok = {currentToken};
+            TornadoExecutionResult verifyRes =
+                    runTargetVerify(
+                            plan, graphs, dflash, embTable, singleTok, 1, pos, state.kvSlot, dim);
+            int firstGenerated;
+            if (greedy) {
+                firstGenerated = dflash.verifyArgmax.get(0);
+            } else {
+                float[][] logitsRows = readVerifyLogits(verifyRes, dflash, 1, vocabSize);
+                float[] probs = new float[vocabSize];
+                SpeculativeVerifier.computeTargetProbs(logitsRows[0], temperature, topP, probs);
+                firstGenerated = sampleCategorical(probs, rng);
+            }
+
+            emitToken(firstGenerated, generatedTokens, model, echo, onTokenGenerated);
+            if (!shouldStop(
+                    firstGenerated,
+                    generatedTokens.size(),
+                    generatedTokenBudget,
+                    stopTokens,
+                    onTokenGenerated)) {
+                // Inject the last prompt position's target features into draft KV cache.
+                runInjectVerify(plan, graphs, dflash, pos, 1);
+                dflash.draftInjectedUpTo = pos + 1;
+                currentToken = firstGenerated;
+                cursor.advance(currentToken);
+                pos++;
+            } else {
+                if (isCancelled(onTokenGenerated)) {
+                    cursor.advance(firstGenerated);
+                }
+                finishMetrics(promptSize, startNanos, decodeStartNanos, generatedTokens.size(), stats);
+                return generatedTokens;
+            }
+        }
+
+        // ── 3. Main DFlash2 speculative decoding loop ────────────────────────
+        int[] verifyTokens = new int[dflash.maxBlock];
+        int[] targetArgmax = new int[dflash.maxBlock];
+        int topK = dCfg.selectorTopK();
+        int rank = dCfg.selectorRank();
+        int[][] candIds = new int[dflash.maxDraft][topK];
+        float[][] unary = new float[dflash.maxDraft][topK];
+        float[] gates = new float[dflash.maxDraft * rank];
+
+        while (pos < actualMaxTokens && generatedTokens.size() < generatedTokenBudget) {
+            int remainingBudget = generatedTokenBudget - generatedTokens.size();
+            int remainingCtx = actualMaxTokens - pos;
+            // A verify batch of (1 + nDraft) tokens produces up to (1 + nDraft) tokens and writes
+            // positions [pos .. pos + nDraft], so cap nDraft so pos + nDraft < actualMaxTokens.
+            int nDraft = Math.min(configuredDraft, Math.min(remainingBudget - 1, remainingCtx - 1));
+
+            if (nDraft <= 0) {
+                // Only 1 token left in budget or context — run a single-row target verify.
+                verifyTokens[0] = currentToken;
+                TornadoExecutionResult verifyRes =
+                        runTargetVerify(
+                                plan,
+                                graphs,
+                                dflash,
+                                embTable,
+                                verifyTokens,
+                                1,
+                                pos,
+                                state.kvSlot,
+                                dim);
+                int nextToken;
+                if (greedy) {
+                    nextToken = dflash.verifyArgmax.get(0);
+                } else {
+                    float[][] logitsRows = readVerifyLogits(verifyRes, dflash, 1, vocabSize);
+                    float[] probs = new float[vocabSize];
+                    SpeculativeVerifier.computeTargetProbs(logitsRows[0], temperature, topP, probs);
+                    nextToken = sampleCategorical(probs, rng);
+                }
+                emitToken(nextToken, generatedTokens, model, echo, onTokenGenerated);
+                if (isCancelled(onTokenGenerated)) {
+                    cursor.advance(nextToken);
+                }
+                break;
+            }
+
+            // (a) Draft nDraft tokens via 1-launch GPU block diffusion + CPU selector walk.
+            long t0 = System.nanoTime();
+            DFlash2Selector.DraftProposal proposal =
+                    runDraft(
+                            plan,
+                            graphs,
+                            dflash,
+                            embTable,
+                            currentToken,
+                            pos,
+                            nDraft,
+                            temperature,
+                            rng,
+                            candIds,
+                            unary,
+                            gates,
+                            dim);
+            long t1 = System.nanoTime();
+
+            // (b) Verify [anchor, draft_0 .. draft_{nDraft-1}] in parallel on target 30B model.
+            int verifyLen = nDraft + 1;
+            verifyTokens[0] = currentToken;
+            System.arraycopy(proposal.tokens(), 0, verifyTokens, 1, nDraft);
+
+            TornadoExecutionResult verifyRes =
+                    runTargetVerify(
+                            plan,
+                            graphs,
+                            dflash,
+                            embTable,
+                            verifyTokens,
+                            verifyLen,
+                            pos,
+                            state.kvSlot,
+                            dim);
+            long t2 = System.nanoTime();
+
+            // (c) Lossless verification (greedy GPU argmax or exact Leviathan rejection sampling).
+            SpeculativeVerifier.VerificationResult vr;
+            if (greedy) {
+                for (int i = 0; i < verifyLen; i++) {
+                    targetArgmax[i] = dflash.verifyArgmax.get(i);
+                }
+                vr = SpeculativeVerifier.verifyGreedy(proposal.tokens(), targetArgmax);
+            } else {
+                float[][] logitsRows = readVerifyLogits(verifyRes, dflash, verifyLen, vocabSize);
+                vr =
+                        SpeculativeVerifier.verifyStochastic(
+                                proposal, logitsRows, temperature, topP, rng);
+            }
+
+            // (d) Emit accepted tokens sequentially, stopping cleanly on EOS/budget/cancel.
+            int[] emittedBatch = vr.emittedTokens();
+            boolean stopped = false;
+            int actualEmitted = 0;
+            for (int tok : emittedBatch) {
+                emitToken(tok, generatedTokens, model, echo, onTokenGenerated);
+                actualEmitted++;
+                if (shouldStop(
+                        tok,
+                        generatedTokens.size(),
+                        generatedTokenBudget,
+                        stopTokens,
+                        onTokenGenerated)) {
+                    if (isCancelled(onTokenGenerated)) {
+                        cursor.advance(tok);
+                    }
+                    stopped = true;
+                    break;
+                }
+            }
+
+            // (e) Inject accepted target features into draft KV cache and advance pos/anchor.
+            long t3 = System.nanoTime();
+            if (!stopped) {
+                int acceptedPositions = vr.acceptedPositions();
+                runInjectVerify(plan, graphs, dflash, pos, acceptedPositions);
+                dflash.draftInjectedUpTo = pos + acceptedPositions;
+                pos += acceptedPositions;
+                currentToken = emittedBatch[emittedBatch.length - 1];
+                cursor.advance(currentToken);
+            } else {
+                // Stopped on a terminal token inside the batch: record injected positions up to
+                // the token before the stop token so multi-turn continuations stay consistent.
+                int committedBeforeStop = actualEmitted - 1;
+                if (committedBeforeStop > 0) {
+                    runInjectVerify(plan, graphs, dflash, pos, committedBeforeStop);
+                    dflash.draftInjectedUpTo = pos + committedBeforeStop;
+                }
+            }
+            long t4 = System.nanoTime();
+
+            stats.recordRound(
+                    nDraft,
+                    Math.min(vr.matchedDrafts(), actualEmitted),
+                    actualEmitted,
+                    t1 - t0,
+                    t2 - t1,
+                    t4 - t3);
+
+            if (stopped) {
+                break;
+            }
+        }
+
+        finishMetrics(promptSize, startNanos, decodeStartNanos, generatedTokens.size(), stats);
+        return generatedTokens;
+    }
+
+    /**
+     * Standalone GPU draft pass for testing/parity (assumes draft KV cache is already populated via
+     * {@link #runInjectVerify} / {@link #injectFromPrefill}).
+     */
+    public static DFlash2Selector.DraftProposal runDraft(
+            TornadoVMMasterPlanBatchPrefillDecode plan,
+            MuseGlimmerDFlash2Graphs graphs,
+            DFlash2Workspace dflash,
+            FloatTensor targetEmbTable,
+            int anchorToken,
+            int pos0,
+            int nDraft,
+            float temperature,
+            SplittableRandom rng,
+            int[][] candIds,
+            float[][] unary,
+            float[] gates,
+            int dim) {
+        int blockLen = nDraft + 1;
+        dflash.draftInfo.set(0, pos0);
+        dflash.draftInfo.set(1, blockLen);
+        dflash.draftInfo.set(2, dflash.draftValidFrom);
+        dflash.draftInfo.set(3, 0);
+
+        dflash.draftLogitInfo.set(0, pos0);
+        dflash.draftLogitInfo.set(1, nDraft);
+        dflash.draftLogitInfo.set(2, 0);
+        dflash.draftLogitInfo.set(3, 0);
+
+        // Stage anchor embedding in row 0 and cached MASK embedding in rows [1..nDraft].
+        float embScale = dflash.config.embeddingScale();
+        decodeRowToFloatArray(targetEmbTable, anchorToken, dim, dflash.draftX, 0, embScale);
+        float[] maskRow = dflash.cachedMaskEmbedding;
+        for (int r = 1; r < blockLen; r++) {
+            int off = r * dim;
+            for (int j = 0; j < dim; j++) {
+                dflash.draftX.set(off + j, maskRow[j]);
+            }
+        }
+
+        plan.executeDFlash2Graph(graphs.draftIdx());
+
+        int topK = dflash.config.selectorTopK();
+        int rank = dflash.config.selectorRank();
+        for (int s = 0; s < nDraft; s++) {
+            int kOff = s * topK;
+            for (int k = 0; k < topK; k++) {
+                candIds[s][k] = dflash.draftTopKIds.get(kOff + k);
+                unary[s][k] = dflash.draftTopKVals.get(kOff + k);
+            }
+            int gOff = s * rank;
+            for (int r = 0; r < rank; r++) {
+                gates[gOff + r] = dflash.draftSelectorGate.get(gOff + r);
+            }
+        }
+
+        return DFlash2Selector.walk(
+                anchorToken,
+                nDraft,
+                candIds,
+                unary,
+                gates,
+                dflash.weights.selectorPredecessorHost,
+                dflash.weights.selectorSuccessorHost,
+                rank,
+                temperature,
+                rng,
+                dflash.config.selectorSoftcapAfterCorrection(),
+                dflash.config.finalLogitSoftcapping());
+    }
+
+    public static TornadoExecutionResult runTargetVerify(
+            TornadoVMMasterPlanBatchPrefillDecode plan,
+            MuseGlimmerDFlash2Graphs graphs,
+            DFlash2Workspace dflash,
+            FloatTensor targetEmbTable,
+            int[] tokens,
+            int activeRows,
+            int pos0,
+            int kvSlot,
+            int dim) {
+        dflash.verifyInfo.set(0, pos0);
+        dflash.verifyInfo.set(1, activeRows);
+        dflash.verifyInfo.set(2, kvSlot);
+        dflash.verifyInfo.set(3, 0);
+
+        for (int r = 0; r < activeRows; r++) {
+            decodeRowToFloatArray(targetEmbTable, tokens[r], dim, dflash.verifyX, r * dim, 0.0f);
+        }
+
+        plan.executeDFlash2Graph(graphs.verifyActIdx());
+        int start = graphs.verifyLayerStartIdx();
+        int count = graphs.verifyLayerCount();
+        for (int g = 0; g < count; g++) {
+            plan.executeDFlash2Graph(start + g);
+        }
+        return plan.executeDFlash2Graph(graphs.verifyLogitsIdx());
+    }
+
+    public static void runInjectVerify(
+            TornadoVMMasterPlanBatchPrefillDecode plan,
+            MuseGlimmerDFlash2Graphs graphs,
+            DFlash2Workspace dflash,
+            int startPos,
+            int nRows) {
+        if (nRows <= 0) {
+            return;
+        }
+        dflash.injectInfo.set(0, startPos);
+        dflash.injectInfo.set(1, nRows);
+        dflash.injectInfo.set(2, 0);
+        dflash.injectInfo.set(3, 0);
+        plan.executeDFlash2Graph(graphs.injectVerifyIdx());
+    }
+
+    private static void injectFromPrefill(
+            TornadoVMMasterPlanBatchPrefillDecode plan,
+            MuseGlimmerDFlash2Graphs graphs,
+            DFlash2Workspace dflash,
+            int startPos,
+            int startRow,
+            int count) {
+        int step = dflash.maxBlock;
+        for (int off = 0; off < count; off += step) {
+            int n = Math.min(step, count - off);
+            dflash.injectInfo.set(0, startPos + off);
+            dflash.injectInfo.set(1, n);
+            dflash.injectInfo.set(2, 0);
+            dflash.injectInfo.set(3, startRow + off);
+            plan.executeDFlash2Graph(graphs.injectPrefillIdx());
+        }
+    }
+
+    private static float[][] readVerifyLogits(
+            TornadoExecutionResult verifyRes,
+            DFlash2Workspace dflash,
+            int rows,
+            int vocabSize) {
+        verifyRes.transferToHost(new DataRange(dflash.verifyLogits).withSize(rows * vocabSize));
+        float[][] out = new float[rows][vocabSize];
+        for (int r = 0; r < rows; r++) {
+            int base = r * vocabSize;
+            float[] dst = out[r];
+            for (int v = 0; v < vocabSize; v++) {
+                dst[v] = dflash.verifyLogits.get(base + v);
+            }
+        }
+        return out;
+    }
+
+    private static void reconcileDraftKvWindow(DFlash2Workspace dflash, int startPosition) {
+        if (startPosition <= 0) {
+            dflash.draftValidFrom = 0;
+            dflash.draftInjectedUpTo = 0;
+            return;
+        }
+        if (startPosition < dflash.draftValidFrom) {
+            dflash.draftValidFrom = startPosition;
+            dflash.draftInjectedUpTo = startPosition;
+        } else if (startPosition < dflash.draftInjectedUpTo) {
+            // Rewind within the retained ring capacity keeps earlier KV entries valid if they were
+            // not overwritten by newer writes.
+            int overwrittenUpTo = dflash.draftInjectedUpTo - dflash.draftKvCapacity;
+            if (overwrittenUpTo > dflash.draftValidFrom) {
+                dflash.draftValidFrom = overwrittenUpTo;
+            }
+            if (dflash.draftValidFrom > startPosition) {
+                dflash.draftValidFrom = startPosition;
+            }
+            dflash.draftInjectedUpTo = startPosition;
+        } else if (startPosition > dflash.draftInjectedUpTo) {
+            // Gap (e.g., previous turn skipped injection): mark validFrom at startPosition so no
+            // stale KV is read.
+            dflash.draftValidFrom = startPosition;
+            dflash.draftInjectedUpTo = startPosition;
+        }
+    }
+
+    private static void ensureMaskEmbedding(
+            DFlash2Workspace dflash, FloatTensor embTable, int dim) {
+        if (dflash.cachedMaskEmbedding != null) {
+            return;
+        }
+        float[] mask = new float[dim];
+        int maskTok = dflash.config.maskTokenId();
+        float scale = dflash.config.embeddingScale();
+        int rowStart = maskTok * dim;
+        for (int j = 0; j < dim; j++) {
+            float v = embTable.getFloat(rowStart + j);
+            mask[j] = scale != 0.0f ? v * scale : v;
+        }
+        dflash.cachedMaskEmbedding = mask;
+    }
+
+    private static void decodeRowToFloatArray(
+            FloatTensor table,
+            int tokenId,
+            int dim,
+            FloatArray dst,
+            int dstOffset,
+            float scale) {
+        int rowStart = tokenId * dim;
+        if (scale != 0.0f) {
+            for (int j = 0; j < dim; j++) {
+                dst.set(dstOffset + j, table.getFloat(rowStart + j) * scale);
+            }
+        } else {
+            for (int j = 0; j < dim; j++) {
+                dst.set(dstOffset + j, table.getFloat(rowStart + j));
+            }
+        }
+    }
+
+    public static FloatTensor wrapEmbeddingTensor(MuseGlimmerTornadoWeights weights) {
+        var emb = weights.getTokenEmbeddingTable();
+        return switch (emb.dataType()) {
+            case Q4_K -> {
+                MemorySegment seg = emb.asByteArray().getSegment();
+                yield new Q4_KFloatTensor((int) (seg.byteSize() / 144 * 256), seg);
+            }
+            case Q8_0 -> {
+                MemorySegment seg = emb.asByteArray().getSegment();
+                yield new Q8_0FloatTensor((int) (seg.byteSize() / 34 * 32), seg);
+            }
+            case Q4_0 -> {
+                MemorySegment seg = emb.asByteArray().getSegment();
+                yield new Q4_0FloatTensor((int) (seg.byteSize() / 18 * 32), seg);
+            }
+            case Q4_1 -> {
+                MemorySegment seg = emb.asByteArray().getSegment();
+                yield new Q4_1FloatTensor((int) (seg.byteSize() / 20 * 32), seg);
+            }
+            case Q5_0 -> {
+                MemorySegment seg = emb.asByteArray().getSegment();
+                yield new Q5_0FloatTensor((int) (seg.byteSize() / 22 * 32), seg);
+            }
+            case Q5_K -> {
+                MemorySegment seg = emb.asByteArray().getSegment();
+                yield new Q5_KFloatTensor((int) (seg.byteSize() / 176 * 256), seg);
+            }
+            case Q6_K -> {
+                MemorySegment seg = emb.asByteArray().getSegment();
+                yield new Q6_KFloatTensor((int) (seg.byteSize() / 210 * 256), seg);
+            }
+            case F16 -> {
+                var hf = emb.asHalfFloatArray();
+                yield new org.beehive.jitllm.tensor.standard.FP16FloatTensor(
+                        hf.getSize(), hf.getSegment());
+            }
+            case F32 -> {
+                var fa = emb.asFloatArray();
+                yield new org.beehive.jitllm.tensor.standard.FP32FloatTensor(
+                        fa.getSize(), fa.getSegment());
+            }
+            default ->
+                    throw new UnsupportedOperationException(
+                            "Unsupported target embedding type for DFlash2: " + emb.dataType());
+        };
+    }
+
+    private static void emitToken(
+            int token,
+            List<Integer> generatedTokens,
+            MuseGlimmer model,
+            boolean echo,
+            IntConsumer onTokenGenerated) {
+        if (echo) {
+            LOGGER.log(
+                    System.Logger.Level.DEBUG,
+                    Tokenizer.replaceControlCharacters(model.tokenizer().decode(List.of(token))));
+        }
+        generatedTokens.add(token);
+        if (onTokenGenerated != null) {
+            onTokenGenerated.accept(token);
+        }
+    }
+
+    private static boolean shouldStop(
+            int token,
+            int generatedCount,
+            int generatedTokenBudget,
+            Set<Integer> stopTokens,
+            IntConsumer onTokenGenerated) {
+        return generatedCount >= generatedTokenBudget
+                || (!IGNORE_EOS && stopTokens.contains(token))
+                || isCancelled(onTokenGenerated);
+    }
+
+    private static boolean isCancelled(IntConsumer onTokenGenerated) {
+        return onTokenGenerated instanceof CancellableTokenConsumer c && c.cancellationRequested();
+    }
+
+    private static int sampleCategorical(float[] probs, SplittableRandom rng) {
+        double r = rng.nextDouble();
+        double cdf = 0.0;
+        int lastPositive = 0;
+        for (int i = 0; i < probs.length; i++) {
+            float p = probs[i];
+            if (p > 0.0f) {
+                lastPositive = i;
+                cdf += p;
+                if (r < cdf) {
+                    return i;
+                }
+            }
+        }
+        return lastPositive;
+    }
+
+    private static void finishMetrics(
+            int promptSize,
+            long startNanos,
+            long decodeStartNanos,
+            int generatedCount,
+            DFlash2Stats stats) {
+        long endNanos = System.nanoTime();
+        RunMetrics.setInferenceMetrics(
+                promptSize,
+                decodeStartNanos - startNanos,
+                generatedCount,
+                endNanos - decodeStartNanos,
+                endNanos - startNanos);
+        RunMetrics.setHasPrefillPhase(true);
+        if (stats.rounds() > 0 && Boolean.getBoolean(DFlash2Configuration.STATS_PROPERTY)) {
+            LOGGER.log(System.Logger.Level.INFO, stats.summary());
+        }
+    }
+}

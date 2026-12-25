@@ -261,7 +261,7 @@ public class MuseGlimmerLayers
     }
 
     /** Layer {@code l}'s arrays, in the order both the decode and the prefill graphs bind them. */
-    static Object[] layerWeights(MuseGlimmerTornadoWeights weights, int l) {
+    public static Object[] layerWeights(MuseGlimmerTornadoWeights weights, int l) {
         MuseGlimmerLayerWeights<TornadoTensor> extra = weights.layers();
         return new Object[] {
             weights.rms_att_weightLayered[l].asFloatArray(),

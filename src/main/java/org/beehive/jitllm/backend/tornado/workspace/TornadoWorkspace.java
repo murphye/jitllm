@@ -129,6 +129,9 @@ public final class TornadoWorkspace {
     public HalfFloatArray[] wrapGlobalKeyCachesFP16;
     public HalfFloatArray[] wrapGlobalValueCachesFP16;
 
+    /** Optional experimental DFlash2 speculative decoding workspace; null when disabled. */
+    public org.beehive.jitllm.backend.tornado.dflash.DFlash2Workspace dflash2;
+
     // @formatter:off
     /**
      * The normalized activation, quantized per block of 32 for the packed-integer projections: four

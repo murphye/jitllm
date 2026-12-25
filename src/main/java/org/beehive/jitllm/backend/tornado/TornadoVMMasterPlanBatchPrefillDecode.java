@@ -290,6 +290,9 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
      */
     @Override
     public void resetSequenceState() {
+        if (state.workspace.dflash2 != null) {
+            state.workspace.dflash2.resetKvTracking();
+        }
         int reset = batchPrefillDecodeForwardPlan.recurrentResetGraph();
         if (reset < 0) {
             TornadoVMMasterPlan.resetSequenceState(
@@ -318,6 +321,62 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
             }
             metrics.report(g.execute());
         }
+
+        // Warm up appended experimental DFlash2 graphs (uploading draft weights and pre-compiling
+        // every kernel) once at startup, then reset draft KV tracking so warmup leaves no state.
+        var dflashGraphs = batchPrefillDecodeForwardPlan.dflash2Graphs();
+        if (dflashGraphs != null && state.workspace.dflash2 != null) {
+            var dflash = state.workspace.dflash2;
+            dflash.verifyX.clear();
+            dflash.verifyInfo.set(0, 0);
+            dflash.verifyInfo.set(1, 1);
+            dflash.verifyInfo.set(2, state.kvSlot);
+            dflash.verifyInfo.set(3, 0);
+            dflash.injectInfo.set(0, 0);
+            dflash.injectInfo.set(1, 1);
+            dflash.injectInfo.set(2, 0);
+            dflash.injectInfo.set(3, 0);
+            dflash.draftX.clear();
+            dflash.draftInfo.set(0, 0);
+            dflash.draftInfo.set(1, 2);
+            dflash.draftInfo.set(2, 0);
+            dflash.draftInfo.set(3, 0);
+            dflash.draftLogitInfo.set(0, 0);
+            dflash.draftLogitInfo.set(1, 1);
+            dflash.draftLogitInfo.set(2, 0);
+            dflash.draftLogitInfo.set(3, 0);
+            for (int i = dflashGraphs.firstIdx(); i <= dflashGraphs.lastIdx(); i++) {
+                executeDFlash2Graph(i);
+            }
+            if (CUDA_GRAPHS) {
+                // Second pass captures the HIP/CUDA graphs during prepare() so the first user
+                // request replays at full steady-state speed with zero capture latency.
+                for (int i = dflashGraphs.firstIdx(); i <= dflashGraphs.lastIdx(); i++) {
+                    executeDFlash2Graph(i);
+                }
+            }
+            dflash.resetKvTracking();
+        }
+    }
+
+    /** Whether this plan carries experimental Muse Glimmer DFlash2 speculative decoding graphs. */
+    public boolean hasDFlash2() {
+        return batchPrefillDecodeForwardPlan.dflash2Graphs() != null
+                && state.workspace.dflash2 != null;
+    }
+
+    /** Experimental Muse Glimmer DFlash2 graph bundle, or {@code null} when disabled. */
+    public org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Graphs dflash2Graphs() {
+        return batchPrefillDecodeForwardPlan.dflash2Graphs();
+    }
+
+    /** Executes one appended DFlash2 graph by index with bound grids and optional HIP/CUDA graph. */
+    public TornadoExecutionResult executeDFlash2Graph(int graphIndex) {
+        var g = boundGraph(graphIndex);
+        if (CUDA_GRAPHS) {
+            g.withCUDAGraph();
+        }
+        return metrics.report(g.execute());
     }
 
     // @formatter:on

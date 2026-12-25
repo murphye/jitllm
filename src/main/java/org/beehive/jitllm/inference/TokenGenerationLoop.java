@@ -1063,6 +1063,29 @@ public final class TokenGenerationLoop {
 
         int batchSize = state.executionPolicy().prefillBatchSize();
         boolean batched = batchSize > 1;
+        if (batched
+                && tornadoVMPlan
+                        instanceof
+                        org.beehive.jitllm.backend.tornado.TornadoVMMasterPlanBatchPrefillDecode
+                        dflashPlan
+                && dflashPlan.hasDFlash2()
+                && model instanceof org.beehive.jitllm.model.museglimmer.MuseGlimmer museGlimmer
+                && state instanceof org.beehive.jitllm.inference.state.MuseGlimmerState museState
+                && org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Runner
+                        .supportsSampler(sampler)) {
+            return org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Runner.generate(
+                    museGlimmer,
+                    museState,
+                    cursor,
+                    startPosition,
+                    promptTokens,
+                    stopTokens,
+                    maxTokens,
+                    sampler,
+                    echo,
+                    onTokenGenerated,
+                    dflashPlan);
+        }
         List<Integer> generatedTokens = new ArrayList<>();
 
         PromptIngestion ingestion = PromptIngestion.of(cursor.seed(), promptTokens, startPosition);

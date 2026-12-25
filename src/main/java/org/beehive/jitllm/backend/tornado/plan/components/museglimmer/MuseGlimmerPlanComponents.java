@@ -52,6 +52,10 @@ public final class MuseGlimmerPlanComponents implements BatchPrefillDecodeForwar
         this.schedulerType = SchedulerDetectionService.determineSchedulerType(model);
     }
 
+    public MuseGlimmerState state() {
+        return state;
+    }
+
     @Override
     public ActivationTaskGraph singleTokenActivation() {
         return MuseGlimmerActivation.single(state, weights, config);

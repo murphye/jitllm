@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayersBatchPrefillMMA;
 import org.beehive.jitllm.backend.tornado.lowering.TornadoSupportSets;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
@@ -63,10 +64,50 @@ public final class MuseGlimmerPlanProvider implements TornadoPlanProvider {
                 PlanStates.expect(MuseGlimmerState.class, state, ID), model);
     }
 
+    /**
+     * Greedy decode can take its token from the device: the logits extend {@code LogitsQ8_0Layer},
+     * applying the scale and soft-cap before {@code argmax_sample}.
+     */
+    @Override
+    public boolean deviceSampling(DataType weights) {
+        return TornadoSupportSets.NATIVE_QUANTIZED.contains(weights);
+    }
+
     /** SIMD-group matrices on Metal, tensor cores on CUDA, matrix fragments on HIP. */
     @Override
     public boolean metalBatchedPrefillDefault(DataType weights) {
         return true;
+    }
+
+    /**
+     * cuBLAS on CUDA (hipBLAS on HIP) for every representation the tensor-core prefill decodes per
+     * chunk into the shared FP16 scratch ({@link MuseGlimmerLayersBatchPrefillMMA}).
+     */
+    @Override
+    public Set<DataType> nativeLibraryWeights(BackendId backend) {
+        return BackendId.CUDA.equals(backend) || BackendId.HIP.equals(backend)
+                ? DEQUANTIZING_MMA_WEIGHTS
+                : Set.of();
+    }
+
+    /**
+     * On HIP with matrix fragments, chunks of 2048 for weights decoded per chunk into the FP16
+     * scratch: the dequantize pass is a fixed cost per chunk, and a wider chunk amortizes it (and
+     * lets hipBLAS reach full matrix occupancy). Measured on a Radeon AI PRO R9700,
+     * Muse-Glimmer-1.5-30B Q4_K: pp2048 1246 -> 1586 (JIT) / 1712 (hipBLAS) tok/s.
+     */
+    @Override
+    public int defaultPrefillBatch(DataType weights, BackendId backend, int fallback) {
+        return defaultPrefillBatch(weights, backend, fallback, PrefillFragments.enabled());
+    }
+
+    static int defaultPrefillBatch(
+            DataType weights, BackendId backend, int fallback, boolean fragmentsEnabled) {
+        return BackendId.HIP.equals(backend)
+                        && fragmentsEnabled
+                        && DEQUANTIZING_MMA_WEIGHTS.contains(weights)
+                ? 2048
+                : fallback;
     }
 
     @Override

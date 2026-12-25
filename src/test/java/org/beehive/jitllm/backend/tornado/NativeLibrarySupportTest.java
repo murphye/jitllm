@@ -224,6 +224,51 @@ public class NativeLibrarySupportTest {
         assertEquals(
                 Optional.empty(),
                 check("llama", DataType.Q8_0, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true));
+        for (DataType weights :
+                new DataType[] {DataType.Q4_0, DataType.Q4_1, DataType.Q4_K, DataType.Q6_K}) {
+            assertEquals(
+                    "muse-glimmer " + weights + " on HIP",
+                    Optional.empty(),
+                    check(
+                            "muse-glimmer",
+                            weights,
+                            ExecutionMode.BATCH_PREFILL_DECODE,
+                            BackendId.HIP,
+                            true));
+            assertEquals(
+                    "muse-glimmer " + weights + " on CUDA",
+                    Optional.empty(),
+                    check(
+                            "muse-glimmer",
+                            weights,
+                            ExecutionMode.BATCH_PREFILL_DECODE,
+                            BackendId.CUDA,
+                            true));
+        }
+        assertTrue(
+                check(
+                                "muse-glimmer",
+                                DataType.Q4_K,
+                                ExecutionMode.BATCH_PREFILL_DECODE,
+                                BackendId.HIP,
+                                false)
+                        .isPresent());
+        assertTrue(
+                check(
+                                "muse-glimmer",
+                                DataType.Q4_K,
+                                ExecutionMode.BATCH_PREFILL_DECODE,
+                                BackendId.METAL,
+                                false)
+                        .isPresent());
+        assertTrue(
+                check(
+                                "muse-glimmer",
+                                DataType.Q8_0,
+                                ExecutionMode.BATCH_PREFILL_DECODE,
+                                BackendId.HIP,
+                                true)
+                        .isPresent());
         assertTrue(
                 check("mistral", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true)
                         .isPresent());

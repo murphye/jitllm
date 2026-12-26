@@ -30,6 +30,7 @@ import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.runtime.backend.BackendId;
 import uk.ac.manchester.tornado.cublas.provider.CuBlasLibraryProvider;
 import uk.ac.manchester.tornado.cublas.provider.HipBlasLibraryProvider;
+import uk.ac.manchester.tornado.cublas.provider.HipBlasLtLibraryProvider;
 import uk.ac.manchester.tornado.cudnn.CuDnn;
 import uk.ac.manchester.tornado.cudnn.provider.CuDnnLibraryProvider;
 import uk.ac.manchester.tornado.runtime.common.TornadoXPUDevice;
@@ -121,6 +122,11 @@ public final class NativePrefillSupport {
     /** Whether cuBLAS can be reached from this process at all. */
     public static boolean cublasAvailable() {
         return Probe.CUBLAS;
+    }
+
+    /** Whether AMD hipBLASLt can be reached on a HIP device. */
+    public static boolean hipBlasLtAvailable() {
+        return Probe.HIPBLAS_LT;
     }
 
     /** The cuBLAS the TornadoVM binding, and the cuDNN builds it pairs with, load. */
@@ -416,6 +422,10 @@ public final class NativePrefillSupport {
                 HIP
                         ? LibraryProbe.loads(HipBlasLibraryProvider::isAvailable)
                         : LibraryProbe.loads(CuBlasLibraryProvider::isAvailable);
+
+        /** Whether hipBLASLt loads on an AMD HIP device. */
+        private static final boolean HIPBLAS_LT =
+                HIP && LibraryProbe.loads(HipBlasLtLibraryProvider::isAvailable);
 
         /**
          * Whether cuDNN itself is reachable. Necessary and <b>not</b> sufficient for the fused

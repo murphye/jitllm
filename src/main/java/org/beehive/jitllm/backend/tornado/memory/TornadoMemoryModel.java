@@ -384,14 +384,17 @@ public final class TornadoMemoryModel {
 
         // ── batch staging, only when a batched capacity is configured ────────
         if (ExecutionMode.of(policy) == ExecutionMode.BATCH_PREFILL_DECODE) {
+            long batchStaging =
+                    prefill.isPresent() && prefill.get().replacesBatchStaging()
+                            ? prefill.get().stagingBytes()
+                            : batchStagingBytes(config, policy.prefillBatchSize())
+                                    + config.additionalBatchWorkspaceBytes(
+                                            policy.prefillBatchSize());
             components.add(
                     new MemoryComponent(
                             "batch staging",
                             BufferClass.BATCH_STAGING,
-                            (batchStagingBytes(config, policy.prefillBatchSize())
-                                            + config.additionalBatchWorkspaceBytes(
-                                                    policy.prefillBatchSize()))
-                                    * planCopies,
+                            batchStaging * planCopies,
                             1,
                             0L));
         }

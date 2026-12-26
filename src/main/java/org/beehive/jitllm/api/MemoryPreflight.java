@@ -216,7 +216,7 @@ final class MemoryPreflight {
                 configuredBudgetBytes(),
                 kv,
                 withWorkspace
-                        ? workspace(model, weightType, options, policy)
+                        ? workspace(model, modelFile, weightType, options, policy)
                         : java.util.Optional.empty(),
                 prepackScratchBytes(modelFile, model.architecture(), policy),
                 sharedPlan,
@@ -294,17 +294,22 @@ final class MemoryPreflight {
                     org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace>
             workspace(
                     ModelLoader.Description model,
+                    Path modelFile,
                     DataType weightType,
                     ModelOptions options,
-                    ExecutionPolicy policy) {
+                    ExecutionPolicy policy)
+                    throws IOException {
         if (weightType == null || policy.prefillBatchSize() <= 1) {
             return java.util.Optional.empty();
         }
+        boolean uniformLayerProjections =
+                ModelLoader.allLayerProjectionsHaveType(modelFile, weightType);
         return TornadoPlanRegistry.provider(model.architecture())
                 .flatMap(
                         provider ->
                                 provider.batchPrefillWorkspace(
                                         weightType,
+                                        uniformLayerProjections,
                                         model.configuration(),
                                         policy.prefillBatchSize(),
                                         policy,
@@ -322,7 +327,7 @@ final class MemoryPreflight {
             Path modelFile, int contextLength, ModelOptions options, ExecutionPolicy policy) {
         try {
             var model = ModelLoader.describe(modelFile, contextLength);
-            var workspace = workspace(model, model.weightType(), options, policy);
+            var workspace = workspace(model, modelFile, model.weightType(), options, policy);
             if (workspace.isEmpty() || !workspace.get().hasResidencyChoice()) {
                 return policy;
             }

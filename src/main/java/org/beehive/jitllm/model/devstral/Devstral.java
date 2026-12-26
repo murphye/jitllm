@@ -60,6 +60,12 @@ public class Devstral extends AbstractModel {
         return ModelType.DEVSTRAL_2;
     }
 
+    /** The key/value width: heads times the stated head size, not a fraction of {@code dim}. */
+    @Override
+    public int kvCacheDim() {
+        return configuration.kvDim();
+    }
+
     /** Block-table KV addressing, on the same flag every other family follows. */
     public State createNewState() {
         State state = new DevstralState(configuration(), -1);

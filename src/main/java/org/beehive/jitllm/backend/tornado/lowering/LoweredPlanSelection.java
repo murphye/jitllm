@@ -168,13 +168,14 @@ public final class LoweredPlanSelection {
             case OFF -> false;
             case ON -> true;
             case AUTO ->
-                    LoweringQualification.qualified().stream()
-                            .anyMatch(
-                                    c ->
-                                            c.architecture().equals(architecture)
-                                                    && (weightType == null
-                                                            || c.dtype() == weightType)
-                                                    && c.mode() == executionMode(policy));
+                    policy.samplingResidency() != SamplingResidency.DEVICE
+                            && LoweringQualification.qualified().stream()
+                                    .anyMatch(
+                                            c ->
+                                                    c.architecture().equals(architecture)
+                                                            && (weightType == null
+                                                                    || c.dtype() == weightType)
+                                                            && c.mode() == executionMode(policy));
         };
     }
 

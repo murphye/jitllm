@@ -121,4 +121,96 @@ public class OpenAIServerContextLengthTest {
         assertEquals(-1, OpenAIServer.loaderContextLength(0));
         assertEquals(8192, OpenAIServer.loaderContextLength(8192));
     }
+
+    @Test
+    public void privateServerAddressingDelegatesToConfigurationOverride() {
+        org.beehive.jitllm.model.Configuration splitCache =
+                new org.beehive.jitllm.model.Configuration() {
+                    @Override
+                    public int dim() {
+                        return 4096;
+                    }
+
+                    @Override
+                    public int hiddenDim() {
+                        return 11008;
+                    }
+
+                    @Override
+                    public int numberOfLayers() {
+                        return 32;
+                    }
+
+                    @Override
+                    public int numberOfHeads() {
+                        return 32;
+                    }
+
+                    @Override
+                    public int numberOfKeyValueHeads() {
+                        return 8;
+                    }
+
+                    @Override
+                    public int numberOfHeadsKey() {
+                        return 8;
+                    }
+
+                    @Override
+                    public int vocabularySize() {
+                        return 32000;
+                    }
+
+                    @Override
+                    public int contextLength() {
+                        return 1_048_576;
+                    }
+
+                    @Override
+                    public int contextLengthModel() {
+                        return 1_048_576;
+                    }
+
+                    @Override
+                    public float rmsNormEps() {
+                        return 1e-5f;
+                    }
+
+                    @Override
+                    public float ropeTheta() {
+                        return 500000f;
+                    }
+
+                    @Override
+                    public int headSize() {
+                        return 128;
+                    }
+
+                    @Override
+                    public int kvDim() {
+                        return 1024;
+                    }
+
+                    @Override
+                    public int kvMul() {
+                        return 4;
+                    }
+
+                    @Override
+                    public String quantization() {
+                        return "Q4_K";
+                    }
+
+                    @Override
+                    public int largestAddressablePrivateContext(
+                            int blockSize, int prefillBatchSize) {
+                        return prefillBatchSize > 1 ? 524_288 : 1_048_576;
+                    }
+                };
+        ServerOptions singleSession = ServerOptions.parse(new String[] {"--model", "split.gguf"});
+        assertEquals(
+                1_048_576, OpenAIServer.addressableContextLength(splitCache, singleSession, 1));
+        assertEquals(
+                524_288, OpenAIServer.addressableContextLength(splitCache, singleSession, 512));
+    }
 }

@@ -20,6 +20,7 @@ package org.beehive.jitllm.api;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import org.beehive.jitllm.inference.CancellableTokenConsumer;
 import org.beehive.jitllm.inference.PromptIngestion;
 import org.beehive.jitllm.inference.sampler.Sampler;
 import org.beehive.jitllm.model.Model;
@@ -112,8 +113,15 @@ public final class DecisionSession implements AutoCloseable {
      * @return {@code result[b][i]} = logit of {@code candidates[b][i]} after branch {@code b}
      */
     public float[][] score(List<Integer> prefix, List<List<Integer>> branches, int[][] candidates) {
+        return scoreInternal(prefix, branches, candidates).logits();
+    }
+
+    private record ScoreRun(float[][] logits, boolean shared) {}
+
+    private ScoreRun scoreInternal(
+            List<Integer> prefix, List<List<Integer>> branches, int[][] candidates) {
         if (branches.isEmpty()) {
-            return new float[0][];
+            return new ScoreRun(new float[0][], false);
         }
         if (candidates.length != branches.size()) {
             throw new IllegalArgumentException(
@@ -138,7 +146,11 @@ public final class DecisionSession implements AutoCloseable {
                             + " tokens; the session holds "
                             + contextLength);
         }
-        return scoreWith(convention(), prefix, branches, candidates);
+        Convention c = convention();
+        boolean shared = c.shared() && canSharePrefix(c, prefix, branches);
+        float[][] logits =
+                scoreWith(shared ? c : Convention.UNSHARED, prefix, branches, candidates);
+        return new ScoreRun(logits, shared);
     }
 
     /**
@@ -211,6 +223,11 @@ public final class DecisionSession implements AutoCloseable {
         for (boolean seedFed : new boolean[] {true, false}) {
             for (int offset : new int[] {0, 1}) {
                 Convention c = new Convention(true, seedFed, offset);
+                // Do not calibrate a convention that would fall back to unshared scoring on the
+                // probe: that would give zero error without testing seedFed or offset.
+                if (!canSharePrefix(c, prefix, branches)) {
+                    continue;
+                }
                 float[] got = scoreWith(c, prefix, branches, candidates)[1];
                 double error = 0;
                 for (int i = 0; i < got.length; i++) {
@@ -230,7 +247,7 @@ public final class DecisionSession implements AutoCloseable {
     private float[][] scoreWith(
             Convention c, List<Integer> prefix, List<List<Integer>> branches, int[][] candidates) {
         float[][] out = new float[branches.size()][];
-        if (!c.shared()) {
+        if (!c.shared() || !canSharePrefix(c, prefix, branches)) {
             for (int b = 0; b < branches.size(); b++) {
                 List<Integer> whole = new ArrayList<>(prefix);
                 whole.addAll(branches.get(b));
@@ -257,6 +274,34 @@ public final class DecisionSession implements AutoCloseable {
             runtime.endTurn();
             session.reset();
         }
+    }
+
+    /**
+     * Whether every branch after the first can safely rewind to {@code prefix.size() + c.offset()}
+     * without reading sliding-window ring entries overwritten by an earlier branch.
+     */
+    private boolean canSharePrefix(
+            Convention c, List<Integer> prefix, List<List<Integer>> branches) {
+        int batch = gpu ? session.executionPolicy().prefillBatchSize() : 1;
+        return canSharePrefix(
+                model.configuration(), prefix.size() + c.offset(), branches, gpu, batch);
+    }
+
+    static boolean canSharePrefix(
+            org.beehive.jitllm.model.Configuration config,
+            int afterPrefix,
+            List<List<Integer>> branches,
+            boolean device,
+            int prefillBatchSize) {
+        if (branches.size() <= 1) {
+            return true;
+        }
+        int maxPriorBranch = 0;
+        for (int b = 0; b < branches.size() - 1; b++) {
+            maxPriorBranch = Math.max(maxPriorBranch, branches.get(b).size());
+        }
+        int highWaterMark = afterPrefix + maxPriorBranch;
+        return config.canRewindKeyValueCache(highWaterMark, afterPrefix, device, prefillBatchSize);
     }
 
     /** Scores {@code tokens} as a whole, from an empty context. */
@@ -311,8 +356,16 @@ public final class DecisionSession implements AutoCloseable {
             branches.add(branch);
             branchTokens += branch.size();
         }
-        float[][] logits = score(prefix, branches, candidates);
-        return new Scored(logits, prefix.size(), branchTokens);
+        ScoreRun run = scoreInternal(prefix, branches, candidates);
+        return scoredResult(
+                run.logits(), prefix.size(), branches.size(), branchTokens, run.shared());
+    }
+
+    static Scored scoredResult(
+            float[][] logits, int prefixSize, int branchCount, int suffixTokens, boolean shared) {
+        int sharedTokens = shared ? prefixSize : 0;
+        int branchTokens = shared ? suffixTokens : suffixTokens + branchCount * prefixSize;
+        return new Scored(logits, sharedTokens, branchTokens);
     }
 
     /**
@@ -330,8 +383,9 @@ public final class DecisionSession implements AutoCloseable {
      * <p>Where the first sample falls depends on the family: a seed that the prompt does not repeat
      * (Qwen's start header, or a {@link SessionRuntime#reseed reseeded} branch) occupies a position
      * of its own. Rather than mirror each loop's position arithmetic, the budget leaves a little
-     * slack and the capturing sampler answers with a token that is the only stop token, so every
-     * loop ends right after its first sample.
+     * slack, the capturing sampler answers with the only stop token, and the token consumer also
+     * signals cancellation once that first sample has been captured — so every loop ends right
+     * after its first sample even when {@code -Djitllm.bench.ignoreEos=true} disables EOS stopping.
      */
     private float[] runOne(int start, List<Integer> prompt, int ingested, int[] wanted) {
         float[] captured = new float[wanted.length];
@@ -347,10 +401,12 @@ public final class DecisionSession implements AutoCloseable {
                     }
                     return stop;
                 };
+        CancellableTokenConsumer stopAfterFirst = stopAfterFirst(seen);
         int budget = Math.min(start + ingested + 3, contextLength);
         Set<Integer> stopTokens = Set.of(stop);
         if (gpu) {
-            runtime.generateOnGpu(model, start, prompt, stopTokens, budget, capture, t -> {});
+            runtime.generateOnGpu(
+                    model, start, prompt, stopTokens, budget, capture, stopAfterFirst);
         } else {
             model.generateTokens(
                     runtime.executionState(),
@@ -360,7 +416,7 @@ public final class DecisionSession implements AutoCloseable {
                     budget,
                     capture,
                     false,
-                    t -> {});
+                    stopAfterFirst);
         }
         if (!seen[0]) {
             throw new IllegalStateException(
@@ -369,6 +425,18 @@ public final class DecisionSession implements AutoCloseable {
                             + "; the generation loop sampled nothing (device-side sampling on?)");
         }
         return captured;
+    }
+
+    static CancellableTokenConsumer stopAfterFirst(boolean[] seen) {
+        return new CancellableTokenConsumer() {
+            @Override
+            public void accept(int token) {}
+
+            @Override
+            public boolean cancellationRequested() {
+                return seen[0];
+            }
+        };
     }
 
     @Override

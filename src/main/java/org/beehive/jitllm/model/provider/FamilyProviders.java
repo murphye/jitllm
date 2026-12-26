@@ -18,14 +18,17 @@
 package org.beehive.jitllm.model.provider;
 
 import org.beehive.jitllm.format.ModelSource;
+import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.loader.DevstralModelLoader;
 import org.beehive.jitllm.model.loader.GraniteLoader;
 import org.beehive.jitllm.model.loader.LlamaModelLoader;
 import org.beehive.jitllm.model.loader.MistralModelLoader;
+import org.beehive.jitllm.model.loader.ModelLoader;
 import org.beehive.jitllm.model.loader.Phi3ModelLoader;
 import org.beehive.jitllm.model.loader.Qwen2MoEModelLoader;
 import org.beehive.jitllm.model.loader.Qwen2ModelLoader;
 import org.beehive.jitllm.model.loader.Qwen3ModelLoader;
+import org.beehive.jitllm.runtime.tensor.DataType;
 
 /**
  * The providers for the architectures this build knows, one per family.
@@ -67,6 +70,12 @@ public final class FamilyProviders {
             return new MistralModelLoader(
                     source.gguf().getFileChannel(), source.gguf(), contextLength, useTornadovm);
         }
+
+        @Override
+        public DataType projectionDataType(ModelSource source, Configuration config) {
+            return ModelLoader.keptTypeFromDescriptors(
+                    source.gguf(), config.numberOfLayers(), ModelLoader.STANDARD_PROJECTION_ROLES);
+        }
     }
 
     public static final class DevstralProvider extends FamilyProvider {
@@ -92,6 +101,12 @@ public final class FamilyProviders {
                 ModelSource source, int contextLength, boolean useTornadovm) {
             return new Qwen2ModelLoader(
                     source.gguf().getFileChannel(), source.gguf(), contextLength, useTornadovm);
+        }
+
+        @Override
+        public DataType projectionDataType(ModelSource source, Configuration config) {
+            return ModelLoader.keptTypeFromDescriptors(
+                    source.gguf(), config.numberOfLayers(), ModelLoader.STANDARD_PROJECTION_ROLES);
         }
     }
 
@@ -125,6 +140,12 @@ public final class FamilyProviders {
             return new Qwen3ModelLoader(
                     source.gguf().getFileChannel(), source.gguf(), contextLength, useTornadovm);
         }
+
+        @Override
+        public DataType projectionDataType(ModelSource source, Configuration config) {
+            return ModelLoader.keptTypeFromDescriptors(
+                    source.gguf(), config.numberOfLayers(), ModelLoader.STANDARD_PROJECTION_ROLES);
+        }
     }
 
     /**
@@ -142,6 +163,12 @@ public final class FamilyProviders {
                 ModelSource source, int contextLength, boolean useTornadovm) {
             return new Qwen2ModelLoader(
                     source.gguf().getFileChannel(), source.gguf(), contextLength, useTornadovm);
+        }
+
+        @Override
+        public DataType projectionDataType(ModelSource source, Configuration config) {
+            return ModelLoader.keptTypeFromDescriptors(
+                    source.gguf(), config.numberOfLayers(), ModelLoader.STANDARD_PROJECTION_ROLES);
         }
     }
 
@@ -173,6 +200,12 @@ public final class FamilyProviders {
                 ModelSource source, int contextLength, boolean useTornadovm) {
             return new GraniteLoader(
                     source.gguf().getFileChannel(), source.gguf(), contextLength, useTornadovm);
+        }
+
+        @Override
+        public DataType projectionDataType(ModelSource source, Configuration config) {
+            return ModelLoader.keptTypeFromDescriptors(
+                    source.gguf(), config.numberOfLayers(), ModelLoader.STANDARD_PROJECTION_ROLES);
         }
     }
 }

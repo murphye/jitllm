@@ -147,4 +147,37 @@ public class Gemma4MemoryPlanTest {
         long elements = ONE_SESSION.elementsPerArray(CONTEXT, 16, 512);
         assertEquals(elements * 2 * Float.BYTES, keyValueBytes(predict(LLAMA_1B)));
     }
+
+    @Test
+    public void gemma4ChargesPleBatchStagingWhenPerLayerEmbeddingsArePresent() {
+        // GEMMA4 has 4 layers, dim=32, embeddingLengthPerLayer=8 -> perLayerTotal=32.
+        // At batch 512 (padded 512): 3*32*4 + 8*(4+2) + 32*(4+2) + 4 = 628 bytes/row.
+        assertEquals(512L * 628L, GEMMA4.additionalBatchWorkspaceBytes(512));
+        assertEquals(0L, GEMMA4.additionalBatchWorkspaceBytes(1));
+
+        Gemma4Configuration noPle =
+                new Gemma4Configuration(
+                        "Q8_0",
+                        32,
+                        4,
+                        4,
+                        2,
+                        4,
+                        6,
+                        new int[] {24, 24, 48, 48},
+                        new boolean[] {true, false, true, false},
+                        3,
+                        2,
+                        0,
+                        20,
+                        CONTEXT,
+                        CONTEXT,
+                        1e-5f,
+                        10000f,
+                        10000f,
+                        5.0f);
+        // Without PLE (embeddingLengthPerLayer=0, e.g. 31B): perLayerTotal=1, segment=1, plus
+        // unconditional wrapPerLayerOutBatch, wrapXFP16Batch, and branchScaleBatch -> 214 B/row.
+        assertEquals(512L * 214L, noPle.additionalBatchWorkspaceBytes(512));
+    }
 }

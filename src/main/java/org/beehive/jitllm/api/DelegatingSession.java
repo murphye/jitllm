@@ -66,6 +66,10 @@ final class DelegatingSession implements GenerationSession {
     private final ConversationEncoder encoder;
 
     private int position;
+
+    /** Highest key/value position written since the last reset (exclusive). */
+    private int highWaterMark;
+
     private boolean started;
     private boolean closed;
 
@@ -427,26 +431,36 @@ final class DelegatingSession implements GenerationSession {
                                 : promptTokens.size() - 1;
         int budget = Math.min(start + ingested + request.maxNewTokens(), contextLength);
         List<Integer> responseTokens;
-        if (gpu) {
-            // The runtime already decided what this session executes with — its own state and plan,
-            // or a binding domain's workspace and shared program. No mode check here.
-            responseTokens =
-                    runtime.generateOnGpu(
-                            model, start, loopPrompt, stopTokens, budget, sampler, onToken);
-        } else {
-            responseTokens =
-                    model.generateTokens(
-                            runtime.executionState(),
-                            start,
-                            loopPrompt,
-                            stopTokens,
-                            budget,
-                            sampler,
-                            false,
-                            onToken);
+        boolean completed = false;
+        try {
+            if (gpu) {
+                // The runtime already decided what this session executes with — its own state and
+                // plan, or a binding domain's workspace and shared program. No mode check here.
+                responseTokens =
+                        runtime.generateOnGpu(
+                                model, start, loopPrompt, stopTokens, budget, sampler, onToken);
+            } else {
+                responseTokens =
+                        model.generateTokens(
+                                runtime.executionState(),
+                                start,
+                                loopPrompt,
+                                stopTokens,
+                                budget,
+                                sampler,
+                                false,
+                                onToken);
+            }
+            completed = true;
+        } finally {
+            runtime.endTurn();
+            if (!completed) {
+                // Generation exited exceptionally (for example from a caller's token callback)
+                // after potentially overwriting ring-buffer or recurrent state. Discard the
+                // retained prefix so the next turn starts cleanly from position 0.
+                resetForDivergence();
+            }
         }
-
-        runtime.endTurn();
 
         boolean hitStopToken =
                 !responseTokens.isEmpty() && stopTokens.contains(responseTokens.getLast());
@@ -457,6 +471,9 @@ final class DelegatingSession implements GenerationSession {
 
         int responseStart = position + promptTokens.size();
         position += promptTokens.size() + responseTokens.size();
+        int writtenEnd =
+                position + seedSlot - (lastTurnComplete || responseTokens.isEmpty() ? 0 : 1);
+        highWaterMark = Math.max(highWaterMark, writtenEnd);
         // Before carryUnconsumedToken steps the position back over a token it carries: that token
         // still filled the context this turn.
         boolean contextFull = position + seedSlot >= contextLength;
@@ -614,7 +631,7 @@ final class DelegatingSession implements GenerationSession {
         if (answer == null) {
             return false;
         }
-        if (canRewind()) {
+        if (canRewindTo(responseStart + seedSlot)) {
             position = responseStart;
             encodedContext.truncate(responseStart);
             carriedHistory = answer;
@@ -623,6 +640,7 @@ final class DelegatingSession implements GenerationSession {
         List<Integer> history = new ArrayList<>(encodedContext.tokens().subList(0, responseStart));
         history.addAll(answer);
         position = 0;
+        highWaterMark = 0;
         encodedContext.clear();
         runtime.reset();
         carriedHistory = history;
@@ -695,6 +713,9 @@ final class DelegatingSession implements GenerationSession {
         }
         // A loop that feeds a seed takes the turn's first token as one, so it needs two.
         int keep = encodedContext.keepFor(full, lastTurnComplete, canRewind(), feedsSeed ? 2 : 1);
+        if (keep > 0 && keep + seedSlot < highWaterMark && !canRewindTo(keep + seedSlot)) {
+            keep = 0;
+        }
         if (keep == 0) {
             resetForDivergence();
             return full;
@@ -709,6 +730,16 @@ final class DelegatingSession implements GenerationSession {
     /** Whether this session can return its key/value cache to an earlier position. */
     private boolean canRewind() {
         return model.configuration().recurrentStateBytes() == 0;
+    }
+
+    /**
+     * Whether this session can resume at {@code targetPosition} without reading sliding-window
+     * entries that later positions already overwrote in a ring buffer.
+     */
+    private boolean canRewindTo(int targetPosition) {
+        int batch = gpu ? executionPolicy.prefillBatchSize() : 1;
+        return model.configuration()
+                .canRewindKeyValueCache(highWaterMark, targetPosition, gpu, batch);
     }
 
     /**
@@ -735,6 +766,7 @@ final class DelegatingSession implements GenerationSession {
     private void resetForDivergence() {
         carriedHistory = List.of();
         position = 0;
+        highWaterMark = 0;
         started = false;
         encodedContext.clear();
         runtime.reset();
@@ -764,6 +796,7 @@ final class DelegatingSession implements GenerationSession {
         // so reset() left a GPU session unusable. It also made "start the conversation over"
         // cost a recompilation and a fresh device allocation, which is not what it means.
         position = 0;
+        highWaterMark = 0;
         started = false;
         encodedContext.clear();
         // What a cut-short or reasoning turn left to feed with the next prompt belongs to the

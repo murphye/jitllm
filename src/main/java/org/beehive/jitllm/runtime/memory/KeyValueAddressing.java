@@ -36,7 +36,26 @@ public final class KeyValueAddressing {
     /** The most elements one TornadoVM array can hold. */
     public static final long MAX_ARRAY_ELEMENTS = Integer.MAX_VALUE;
 
+    /** The most logical blocks per slot the 16-bit field of {@code kvBlockCfg} can encode. */
+    public static final int MAX_BLOCKS_PER_SLOT = 0xFFFF;
+
     private KeyValueAddressing() {}
+
+    /**
+     * The smallest power-of-two multiple of {@code baseBlockSize} whose logical block count for
+     * {@code contextLength} fits in the 16-bit {@code maxBlocksPerSlot} field of {@code
+     * kvBlockCfg}. Keeps {@code baseBlockSize} (16) up to 1,048,560 tokens and steps up to 32 at
+     * 1,048,576 so block-table addressing never wraps.
+     */
+    public static int privateBlockSize(int contextLength, int baseBlockSize) {
+        int blockSize = baseBlockSize;
+        while (contextLength > 0
+                && (contextLength + (long) blockSize - 1) / blockSize > MAX_BLOCKS_PER_SLOT
+                && blockSize <= Integer.MAX_VALUE / 2) {
+            blockSize <<= 1;
+        }
+        return blockSize;
+    }
 
     /** Elements of one sequence's key (or value) array for {@code contextLength} tokens. */
     public static long privateElements(int contextLength, int kvLayers, int kvDim, int blockSize) {
@@ -49,6 +68,33 @@ public final class KeyValueAddressing {
         long perBlock = (long) kvLayers * blockSize * kvDim;
         long blocks = MAX_ARRAY_ELEMENTS / perBlock;
         return (int) Math.min(Integer.MAX_VALUE, blocks * blockSize);
+    }
+
+    /**
+     * The longest context addressable when {@link #privateBlockSize} steps up the block size so
+     * {@code blocksPerSeq} stays within {@link #MAX_BLOCKS_PER_SLOT} while each array stays within
+     * {@link #MAX_ARRAY_ELEMENTS}.
+     */
+    public static int largestAdaptivePrivateContext(int kvLayers, int kvDim, int baseBlockSize) {
+        int best = 0;
+        long block = Math.max(1, baseBlockSize);
+        while (block <= Integer.MAX_VALUE) {
+            long perBlock = (long) kvLayers * block * kvDim;
+            if (perBlock <= 0 || perBlock > MAX_ARRAY_ELEMENTS) {
+                break;
+            }
+            long maxByElements = MAX_ARRAY_ELEMENTS / perBlock;
+            long blocks = Math.min(maxByElements, MAX_BLOCKS_PER_SLOT);
+            long tokens = Math.min(Integer.MAX_VALUE, blocks * block);
+            if (tokens > best) {
+                best = (int) tokens;
+            }
+            if (maxByElements <= MAX_BLOCKS_PER_SLOT) {
+                break;
+            }
+            block <<= 1;
+        }
+        return best;
     }
 
     /**

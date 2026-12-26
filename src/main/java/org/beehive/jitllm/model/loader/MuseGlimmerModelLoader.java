@@ -18,6 +18,7 @@ import org.beehive.jitllm.model.format.MuseGlimmerChatFormat;
 import org.beehive.jitllm.model.museglimmer.MuseGlimmer;
 import org.beehive.jitllm.model.museglimmer.MuseGlimmerConfiguration;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
+import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 import org.beehive.jitllm.tokenizer.MuseGlimmerTokenizer;
@@ -29,6 +30,23 @@ public class MuseGlimmerModelLoader
         extends AbstractModelLoader<MuseGlimmer, MuseGlimmerConfiguration> {
 
     private static final String ARCH = "muse-glimmer.";
+
+    /** Exact projection roles passed to {@link ModelLoader#keptType} in GPU weight loading. */
+    private static final String[] GPU_PROJECTION_ROLES = {
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_v.weight",
+        "attn_output.weight",
+        "attn_gate.weight",
+        "ffn_gate.weight",
+        "ffn_down.weight",
+        "ffn_up.weight"
+    };
+
+    /** GPU-materialized projection type from already-parsed metadata, matching {@code keptType}. */
+    public static DataType projectionDataType(GGUF gguf, int layers) {
+        return keptTypeFromDescriptors(gguf, layers, GPU_PROJECTION_ROLES);
+    }
 
     public MuseGlimmerModelLoader(
             FileChannel fileChannel, GGUF gguf, int contextLength, boolean useTornadovm) {

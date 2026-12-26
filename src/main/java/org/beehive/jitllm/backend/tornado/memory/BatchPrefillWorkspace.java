@@ -32,30 +32,74 @@ package org.beehive.jitllm.backend.tornado.memory;
  * @param perChunkBytes the total with one per-chunk scratch instead
  */
 public record BatchPrefillWorkspace(
-        long residentContiguousSize, long residentBytes, long perChunkBytes) {
+        long residentContiguousSize,
+        long residentBytes,
+        long perChunkBytes,
+        long stagingOverrideBytes) {
+
+    public BatchPrefillWorkspace(
+            long residentContiguousSize, long residentBytes, long perChunkBytes) {
+        this(residentContiguousSize, residentBytes, perChunkBytes, -1L);
+    }
 
     public BatchPrefillWorkspace {
-        if (residentContiguousSize < 0 || residentBytes < 0 || perChunkBytes < 0) {
+        if (residentContiguousSize < 0
+                || residentBytes < 0
+                || perChunkBytes < 0
+                || stagingOverrideBytes < -1L) {
             throw new IllegalArgumentException("workspace sizes cannot be negative");
         }
     }
 
     /** A family with no choice between kept and refilled copies: the same buffers either way. */
     public static BatchPrefillWorkspace withoutResidencyChoice(long bytes) {
-        return new BatchPrefillWorkspace(0, bytes, bytes);
+        return new BatchPrefillWorkspace(0, bytes, bytes, -1L);
+    }
+
+    /**
+     * A family with no residency choice that binds only {@code stagingBytes} of shared batch
+     * staging on device (omitting unused default FP32/FP16 staging arrays).
+     */
+    public static BatchPrefillWorkspace withoutResidencyChoiceReplacingStaging(
+            long bytes, long stagingBytes) {
+        if (stagingBytes < 0) {
+            throw new IllegalArgumentException("staging bytes cannot be negative");
+        }
+        return new BatchPrefillWorkspace(0, bytes, bytes, stagingBytes);
     }
 
     /** The sum of this workspace and {@code other}. */
     public BatchPrefillWorkspace plus(BatchPrefillWorkspace other) {
+        long staging;
+        if (stagingOverrideBytes < 0 && other.stagingOverrideBytes < 0) {
+            staging = -1L;
+        } else if (stagingOverrideBytes < 0) {
+            staging = other.stagingOverrideBytes;
+        } else if (other.stagingOverrideBytes < 0) {
+            staging = stagingOverrideBytes;
+        } else {
+            staging = stagingOverrideBytes + other.stagingOverrideBytes;
+        }
         return new BatchPrefillWorkspace(
                 residentContiguousSize + other.residentContiguousSize,
                 residentBytes + other.residentBytes,
-                perChunkBytes + other.perChunkBytes);
+                perChunkBytes + other.perChunkBytes,
+                staging);
     }
 
     /** This workspace plus {@code bytes} that are the same whether decoded weights stay or not. */
     public BatchPrefillWorkspace plus(long bytes) {
         return plus(withoutResidencyChoice(bytes));
+    }
+
+    /** Whether this workspace explicitly specifies the device-bound batch staging bytes. */
+    public boolean replacesBatchStaging() {
+        return stagingOverrideBytes >= 0;
+    }
+
+    /** Device-bound batch staging bytes when {@link #replacesBatchStaging()} is {@code true}. */
+    public long stagingBytes() {
+        return stagingOverrideBytes;
     }
 
     /** Whether the family can either keep its projection copies or refill them per chunk. */

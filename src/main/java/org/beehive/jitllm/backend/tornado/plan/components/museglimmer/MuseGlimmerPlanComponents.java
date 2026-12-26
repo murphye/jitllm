@@ -25,6 +25,7 @@ import org.beehive.jitllm.backend.tornado.layers.TransformerLayerTaskGraphs;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerActivation;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayers;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayersBatchPrefill;
+import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayersBatchPrefillLt;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayersBatchPrefillMMA;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayersDecode;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLogits;
@@ -102,6 +103,9 @@ public final class MuseGlimmerPlanComponents implements BatchPrefillDecodeForwar
 
     @Override
     public BatchPrefillTransformerLayerTaskGraphs batchPrefillTransformerLayers(int batchSize) {
+        if (MuseGlimmerLayersBatchPrefillLt.eligible(state, weights, config, batchSize)) {
+            return new MuseGlimmerLayersBatchPrefillLt(state, weights, config, batchSize);
+        }
         return TensorCoreSupport.isTensorCoreCapableBackend()
                 ? new MuseGlimmerLayersBatchPrefillMMA(state, weights, config, batchSize)
                 : new MuseGlimmerLayersBatchPrefill(state, weights, config, batchSize);

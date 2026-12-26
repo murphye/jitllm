@@ -58,6 +58,7 @@ public class MemoryPreflightMuseGlimmerTest {
     private static final int ARRAY = 9;
     private static final int GGML_TYPE_F16 = 1;
     private static final int GGML_TYPE_Q4_K = 12;
+    private static final int GGML_TYPE_Q6_K = 14;
     private static final int GGML_TYPE_BF16 = 30;
 
     private static final Device SIMULATED_CUDA =
@@ -135,6 +136,35 @@ public class MemoryPreflightMuseGlimmerTest {
         // BF16 projections materialize as F16 on GPU.
         Path bf16 = writeSyntheticMuseGlimmerGguf(2048, GGML_TYPE_BF16, GGML_TYPE_BF16);
         assertEquals(DataType.F16, ModelLoader.describe(bf16, -1).weightType());
+
+        // Mixed Q4_K / Q6_K resolves to Q4_K weightType but fails uniform layer projection check
+        // so preflight selects MMA rather than uniform-Q4_K hipBLASLt.
+        Path pureQ4k = writeSyntheticMuseGlimmerGguf(2048, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K);
+        Path mixedQ4kQ6k = writeSyntheticMuseGlimmerGguf(2048, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K);
+        assertEquals(DataType.Q4_K, ModelLoader.describe(mixedQ4kQ6k, -1).weightType());
+        assertTrue(ModelLoader.allLayerProjectionsHaveType(pureQ4k, DataType.Q4_K));
+        assertFalse(ModelLoader.allLayerProjectionsHaveType(mixedQ4kQ6k, DataType.Q4_K));
+        var mixedCfg = ModelLoader.describe(mixedQ4kQ6k, 4096).configuration();
+        TornadoDevices.building(
+                SIMULATED_CUDA,
+                () -> {
+                    ExecutionPolicy nativeBatched =
+                            ExecutionPolicy.builder()
+                                    .phaseStrategy(ExecutionPolicy.PhaseStrategy.PREFILL_DECODE)
+                                    .prefillBatchSize(512)
+                                    .nativeLibraries(true)
+                                    .build();
+                    var provider =
+                            new org.beehive.jitllm.backend.tornado.plan.MuseGlimmerPlanProvider();
+                    var nonUniform =
+                            provider.batchPrefillWorkspace(
+                                    DataType.Q4_K, false, mixedCfg, 512, nativeBatched, true);
+                    assertTrue(nonUniform.isPresent());
+                    assertFalse(
+                            "mixed Q4_K/Q6_K must not select hipBLASLt staging override",
+                            nonUniform.get().replacesBatchStaging());
+                    return null;
+                });
     }
 
     @Test

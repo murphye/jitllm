@@ -226,6 +226,36 @@ public final class ModelLoader {
     }
 
     /**
+     * Metadata-only check that every per-layer attention and FFN projection tensor ({@code blk.*})
+     * in {@code ggufPath} materializes on GPU with {@code expected}.
+     */
+    public static boolean allLayerProjectionsHaveType(Path ggufPath, DataType expected)
+            throws IOException {
+        GGUF gguf = GGUF.loadGGUFMetadata(ggufPath);
+        boolean sawLayerProj = false;
+        for (GGUF.GGUFTensorInfo info : gguf.getTensorInfos().values()) {
+            String name = info.name();
+            if (name.startsWith("blk.")
+                    && (name.endsWith(".attn_q.weight")
+                            || name.endsWith(".attn_k.weight")
+                            || name.endsWith(".attn_v.weight")
+                            || name.endsWith(".attn_output.weight")
+                            || name.endsWith(".attn_gate.weight")
+                            || name.endsWith(".attn_output_gate.weight")
+                            || name.endsWith(".ffn_gate.weight")
+                            || name.endsWith(".ffn_down.weight")
+                            || name.endsWith(".ffn_up.weight"))) {
+                sawLayerProj = true;
+                if (DataTypeMapping.materializedType(info.ggmlType(), ExecutionTarget.GPU)
+                        != expected) {
+                    return false;
+                }
+            }
+        }
+        return sawLayerProj;
+    }
+
+    /**
      * The bytes of the largest per-layer projection a plan would prepack, given the representations
      * it prepacks: a two-dimensional {@code blk.*} tensor of one of {@code prepacked} whose shape
      * fits ({@link WeightPrepacking#fits}). Zero when there is none.

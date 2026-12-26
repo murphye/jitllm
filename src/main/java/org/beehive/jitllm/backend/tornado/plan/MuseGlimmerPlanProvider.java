@@ -23,6 +23,7 @@ import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
+import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayersBatchPrefillLt;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayersBatchPrefillMMA;
 import org.beehive.jitllm.backend.tornado.lowering.TornadoSupportSets;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
@@ -129,11 +130,28 @@ public final class MuseGlimmerPlanProvider implements TornadoPlanProvider {
             int batchSize,
             ExecutionPolicy policy,
             boolean fp16Cache) {
+        return batchPrefillWorkspace(weights, false, config, batchSize, policy, fp16Cache);
+    }
+
+    @Override
+    public Optional<BatchPrefillWorkspace> batchPrefillWorkspace(
+            DataType weights,
+            boolean uniformLayerProjections,
+            Configuration config,
+            int batchSize,
+            ExecutionPolicy policy,
+            boolean fp16Cache) {
+        MuseGlimmerConfiguration museCfg = (MuseGlimmerConfiguration) config;
+        if (uniformLayerProjections
+                && MuseGlimmerLayersBatchPrefillLt.eligibleForPreflight(
+                        weights, museCfg, policy, fp16Cache)) {
+            return Optional.of(MuseGlimmerLayersBatchPrefillLt.workspace(museCfg, batchSize));
+        }
         return TensorCoreSupport.isTensorCoreCapableBackend()
                         && DEQUANTIZING_MMA_WEIGHTS.contains(weights)
                 ? Optional.of(
                         MuseGlimmerLayersBatchPrefillMMA.workspace(
-                                (MuseGlimmerConfiguration) config, weights, batchSize, policy))
+                                museCfg, weights, batchSize, policy))
                 : Optional.empty();
     }
 

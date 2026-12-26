@@ -230,6 +230,53 @@ public class TornadoPlanRegistryTest {
         assertTrue(lfm2.batchDecodeLayers(null, null, null).isEmpty());
     }
 
+    @Test
+    public void museGlimmerDeclaresDeviceSamplingAndNativeLibrariesOnCudaAndHip() {
+        var muse = provider("muse-glimmer");
+        assertEquals(
+                Set.of(DataType.Q4_0, DataType.Q4_1, DataType.Q4_K, DataType.Q6_K),
+                muse.nativeLibraryWeights(org.beehive.jitllm.runtime.backend.BackendId.CUDA));
+        assertEquals(
+                Set.of(DataType.Q4_0, DataType.Q4_1, DataType.Q4_K, DataType.Q6_K),
+                muse.nativeLibraryWeights(org.beehive.jitllm.runtime.backend.BackendId.HIP));
+        assertEquals(
+                Set.of(),
+                muse.nativeLibraryWeights(org.beehive.jitllm.runtime.backend.BackendId.METAL));
+        assertEquals(
+                Set.of(),
+                muse.nativeLibraryWeights(org.beehive.jitllm.runtime.backend.BackendId.OPENCL));
+        assertTrue(muse.deviceSampling(DataType.Q4_K));
+        assertFalse(muse.deviceSampling(DataType.F16));
+        assertEquals(
+                2048,
+                MuseGlimmerPlanProvider.defaultPrefillBatch(
+                        DataType.Q4_K,
+                        org.beehive.jitllm.runtime.backend.BackendId.HIP,
+                        512,
+                        true));
+        assertEquals(
+                512,
+                MuseGlimmerPlanProvider.defaultPrefillBatch(
+                        DataType.Q4_K,
+                        org.beehive.jitllm.runtime.backend.BackendId.HIP,
+                        512,
+                        false));
+        assertEquals(
+                512,
+                MuseGlimmerPlanProvider.defaultPrefillBatch(
+                        DataType.Q4_K,
+                        org.beehive.jitllm.runtime.backend.BackendId.CUDA,
+                        512,
+                        true));
+        assertEquals(
+                512,
+                MuseGlimmerPlanProvider.defaultPrefillBatch(
+                        DataType.Q8_0,
+                        org.beehive.jitllm.runtime.backend.BackendId.HIP,
+                        512,
+                        true));
+    }
+
     private static TornadoPlanProvider provider(String architecture) {
         ArchitectureId id = ArchitectureId.of(architecture);
         return TornadoPlanRegistry.discover().stream()

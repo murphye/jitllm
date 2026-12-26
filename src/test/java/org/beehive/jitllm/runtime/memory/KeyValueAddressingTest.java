@@ -83,4 +83,24 @@ public class KeyValueAddressingTest {
         assertTrue(message, message.startsWith("[GPUL-MEM-004] "));
         assertTrue(message, message.contains("74896") && message.contains("131072"));
     }
+
+    /** At 1,048,576 tokens, 16-token blocks need 65,536 entries — one past the 16-bit field. */
+    @Test
+    public void privateBlockSizeStepsUpBeforeThe16BitBlockCountOverflows() {
+        assertEquals(16, KeyValueAddressing.privateBlockSize(4_096, BLOCK));
+        assertEquals(16, KeyValueAddressing.privateBlockSize(1_048_560, BLOCK));
+        assertEquals(32, KeyValueAddressing.privateBlockSize(1_048_576, BLOCK));
+        assertEquals(32, KeyValueAddressing.privateBlockSize(2_097_120, BLOCK));
+        assertEquals(64, KeyValueAddressing.privateBlockSize(2_097_152, BLOCK));
+    }
+
+    @Test
+    public void largestAdaptivePrivateContextExtendsBeyondSingle16BitBlockTable() {
+        // 1 layer x 256 kvDim -> MAX_ARRAY_ELEMENTS / (16 * 256) = 524,287 blocks (> 65,535),
+        // so stepping up block size reaches 8,388,544 tokens while staying under 2^31-1 elements.
+        int fixed = KeyValueAddressing.largestPrivateContext(1, 256, BLOCK);
+        int adaptive = KeyValueAddressing.largestAdaptivePrivateContext(1, 256, BLOCK);
+        assertTrue(adaptive >= 1_048_576);
+        assertTrue(adaptive <= fixed);
+    }
 }

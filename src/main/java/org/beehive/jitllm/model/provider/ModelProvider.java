@@ -23,6 +23,7 @@ import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.model.ArchitectureId;
+import org.beehive.jitllm.runtime.tensor.DataType;
 
 /**
  * Recognizes a model source and loads it.
@@ -71,6 +72,15 @@ public interface ModelProvider {
      */
     default Configuration configuration(ModelSource source, int contextLength) throws IOException {
         return load(source, BackendId.CPU, contextLength).configuration();
+    }
+
+    /**
+     * The GPU-materialized projection weight type this provider reports when loaded from {@code
+     * source}, derived from already-parsed metadata and tensor descriptors alone, or {@code null}
+     * to fall back to {@code general.file_type}.
+     */
+    default DataType projectionDataType(ModelSource source, Configuration config) {
+        return null;
     }
 
     /** For diagnostics: which provider answered, in a message a user can act on. */

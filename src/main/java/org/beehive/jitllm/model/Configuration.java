@@ -17,6 +17,8 @@
  */
 package org.beehive.jitllm.model;
 
+import org.beehive.jitllm.runtime.memory.KeyValueAddressing;
+import org.beehive.jitllm.runtime.memory.KeyValueReservation;
 import org.beehive.jitllm.runtime.tensor.DataType;
 
 public interface Configuration {
@@ -92,6 +94,67 @@ public interface Configuration {
      */
     default long keyValueElementsPerPosition() {
         return (long) keyValueLayerCount() * kvDim();
+    }
+
+    /**
+     * Total key (or value) elements allocated across all key/value layers for a given provisioning
+     * and prefill batch width.
+     *
+     * <p>Defaults to every key/value layer retaining the whole context ({@code positions ×
+     * keyValueElementsPerPosition()}). A family whose sliding-window layers keep a bounded ring
+     * buffer rather than the whole context overrides this so memory prediction reflects what its
+     * state actually allocates.
+     */
+    default long keyValueElements(KeyValueReservation reservation, int prefillBatchSize) {
+        return reservation.elementsPerArray(contextLength(), 1, 1) * keyValueElementsPerPosition();
+    }
+
+    /**
+     * The longest context this family's private key/value cache can address, in whole blocks.
+     *
+     * <p>For a family whose layers all share one key/value array, that is bounded by {@link
+     * KeyValueAddressing#MAX_ARRAY_ELEMENTS} across every key/value layer. A family that splits its
+     * global layers across separate arrays and stores its sliding-window layers in a fixed-size
+     * ring buffer overrides this so preflight and allocation agree.
+     */
+    default int largestAddressablePrivateContext(int blockSize) {
+        return KeyValueAddressing.largestPrivateContext(
+                keyValueLayerCount(), keyValueAddressingWidth(), blockSize);
+    }
+
+    /**
+     * Same as {@link #largestAddressablePrivateContext(int)} for a known {@code prefillBatchSize},
+     * which matters when a family's sliding-window ring grows with the prefill chunk width.
+     */
+    default int largestAddressablePrivateContext(int blockSize, int prefillBatchSize) {
+        return largestAddressablePrivateContext(blockSize);
+    }
+
+    /**
+     * Whether this family allocates the scalar {@code heads × contextLength} decode attention
+     * scratch on the device. Families whose decode attention is always split-KV or flash allocate
+     * only the fixed-size split scratch and override this to {@code false}.
+     */
+    default boolean usesScalarAttentionWorkspace() {
+        return true;
+    }
+
+    /**
+     * Whether a session that has written positions up to {@code highWaterMark} (exclusive) can
+     * rewind its key/value cache to {@code targetPosition} without exposing overwritten
+     * sliding-window entries.
+     *
+     * <p>Defaults to {@code recurrentStateBytes() == 0}: a full-history cache never overwrites
+     * earlier positions, whereas a recurrent state cannot rewind at all. A family whose
+     * sliding-window layers reuse slots in a ring buffer overrides this so prefix reuse resets
+     * cleanly whenever rewinding would cross an evicted window entry.
+     */
+    default boolean canRewindKeyValueCache(
+            int highWaterMark, int targetPosition, boolean device, int prefillBatchSize) {
+        if (targetPosition >= highWaterMark) {
+            return true;
+        }
+        return recurrentStateBytes() == 0;
     }
 
     /** The widest feed-forward of any layer, which a buffer every layer shares must hold. */

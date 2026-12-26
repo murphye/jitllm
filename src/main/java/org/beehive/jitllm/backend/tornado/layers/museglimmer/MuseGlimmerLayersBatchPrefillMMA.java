@@ -32,6 +32,7 @@ import org.beehive.jitllm.backend.tornado.ops.Target;
 import org.beehive.jitllm.backend.tornado.ops.WorkPlan;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.backend.tornado.workspace.HybridPagedKvCache;
 import org.beehive.jitllm.inference.state.MuseGlimmerState;
 import org.beehive.jitllm.inference.weights.MuseGlimmerLayerWeights;
 import org.beehive.jitllm.inference.weights.tornado.MuseGlimmerTornadoWeights;
@@ -68,7 +69,13 @@ public final class MuseGlimmerLayersBatchPrefillMMA extends LlamaFP16LayersBatch
             MuseGlimmerTornadoWeights weights,
             MuseGlimmerConfiguration config,
             int batchSize) {
-        super(state, weights, config, batchSize);
+        super(requireAttention(state, config), weights, config, batchSize);
+    }
+
+    private static MuseGlimmerState requireAttention(
+            MuseGlimmerState state, MuseGlimmerConfiguration config) {
+        MuseGlimmerLayers.requireAttention(state, config);
+        return state;
     }
 
     /** What these layers allocate for one session beyond the shared batch staging. */
@@ -77,6 +84,21 @@ public final class MuseGlimmerLayersBatchPrefillMMA extends LlamaFP16LayersBatch
             DataType weights,
             int batchSize,
             ExecutionPolicy policy) {
+        return workspace(
+                config,
+                weights,
+                batchSize,
+                policy,
+                TensorCoreBatchAttention.pagedFor(config.headSize()));
+    }
+
+    /** Same as {@link #workspace} with paged-attention mode explicit for unit tests. */
+    public static BatchPrefillWorkspace workspace(
+            MuseGlimmerConfiguration config,
+            DataType weights,
+            int batchSize,
+            ExecutionPolicy policy,
+            boolean pagedAttention) {
         int rows = (batchSize + 127) & ~127;
         List<Region> regions =
                 new ArrayList<>(
@@ -102,7 +124,8 @@ public final class MuseGlimmerLayersBatchPrefillMMA extends LlamaFP16LayersBatch
                                 config.headSize(),
                                 config.numberOfHeads(),
                                 rows,
-                                config.contextLength()));
+                                config.contextLength(),
+                                pagedAttention));
     }
 
     private static Operation gate(MuseGlimmerConfiguration config, int rows, DataType type) {
@@ -122,6 +145,69 @@ public final class MuseGlimmerLayersBatchPrefillMMA extends LlamaFP16LayersBatch
 
     private MuseGlimmerLayerWeights<TornadoTensor> extra() {
         return ((MuseGlimmerTornadoWeights) weights).layers();
+    }
+
+    @Override
+    protected boolean usesSharedFlatKvCache() {
+        return false;
+    }
+
+    @Override
+    protected Object[] layerWeights(int layerIndex) {
+        return new Object[] {
+            weights.rms_att_weightLayered[layerIndex].asFloatArray(),
+            weights.wqLayered[layerIndex].deviceArray(),
+            weights.wkLayered[layerIndex].deviceArray(),
+            weights.wvLayered[layerIndex].deviceArray(),
+            weights.woLayered[layerIndex].deviceArray(),
+            weights.rms_ffn_weightLayered[layerIndex].asFloatArray(),
+            weights.w1Layered[layerIndex].deviceArray(),
+            weights.w2Layered[layerIndex].deviceArray(),
+            weights.w3Layered[layerIndex].deviceArray(),
+            weights.freq_cis_realFlat.asFloatArray()
+        };
+    }
+
+    @Override
+    protected void bindLayerKvCache(TaskGraph batchPrefillLayer, int l) {
+        boolean sliding = config().isSlidingWindowLayer(l);
+        int prevSliding = config().previousSlidingWindowLayer(l);
+        int prevGlobal = config().previousGlobalLayer(l);
+        state.workspace.hybridKv.bindPrefillLayer(
+                batchPrefillLayer,
+                sliding,
+                sliding ? -1 : config().globalLayerIndex(l),
+                prevSliding < 0 ? null : family.batchPrefillLayer(prevSliding),
+                prevGlobal < 0 ? null : family.batchPrefillLayer(prevGlobal));
+    }
+
+    @Override
+    protected void persistLayerKvCache(TaskGraph batchPrefillLayer, int l) {
+        boolean sliding = config().isSlidingWindowLayer(l);
+        state.workspace.hybridKv.persistPrefillLayer(
+                batchPrefillLayer, sliding, sliding ? -1 : config().globalLayerIndex(l));
+    }
+
+    @Override
+    protected void appendTensorCoreAttention(TaskGraph batchPrefillLayer, int l, int kvLayer) {
+        boolean sliding = config().isSlidingWindowLayer(l);
+        HybridPagedKvCache.LayerSlice kv =
+                sliding
+                        ? state.workspace.hybridKv.sliceForSliding(
+                                config().slidingWindowLayerIndex(l))
+                        : state.workspace.hybridKv.sliceForGlobal(config().globalLayerIndex(l));
+        tensorCoreAttention()
+                .appendTasks(
+                        batchPrefillLayer,
+                        context,
+                        kv.keyCache(),
+                        kv.valueCache(),
+                        kv.blockTable(),
+                        kv.blockCfg(),
+                        kv.blockStride(),
+                        kv.cacheLayer(),
+                        "",
+                        attentionWindow(l));
     }
 
     @Override
@@ -184,6 +270,11 @@ public final class MuseGlimmerLayersBatchPrefillMMA extends LlamaFP16LayersBatch
     protected boolean familyRopeAndCache(TaskGraph graph, int l, int kvLayer) {
         var ws = state.workspace;
         var extra = extra();
+        boolean sliding = config().isSlidingWindowLayer(l);
+        HybridPagedKvCache.LayerSlice kv =
+                sliding
+                        ? ws.hybridKv.sliceForSliding(config().slidingWindowLayerIndex(l))
+                        : ws.hybridKv.sliceForGlobal(config().globalLayerIndex(l));
         graph.task(
                 "batch_rope_kv",
                 MuseGlimmerKernels::normRotateCacheRows,
@@ -195,18 +286,17 @@ public final class MuseGlimmerLayersBatchPrefillMMA extends LlamaFP16LayersBatch
                 extra.queryNorm()[l].asFloatArray(),
                 extra.keyNorm()[l].asFloatArray(),
                 weights.freq_cis_realFlat.asFloatArray(),
-                weights.freq_cis_imagFlat.asFloatArray(),
-                ws.wrapKeyCacheFP16,
-                ws.wrapValueCacheFP16,
+                kv.keyCache(),
+                kv.valueCache(),
                 config.numberOfHeads() | config.numberOfKeyValueHeads() << 16,
                 config.headSize(),
                 config.queryDim() + 2 * config.kvDim(),
                 config.rmsNormEps(),
-                config().isSlidingWindowLayer(l) ? 1 : 0,
-                kvLayer,
-                ws.wrapBlockTable,
-                state.kvBlockCfg,
-                state.kvBlockStride);
+                sliding ? 1 : 0,
+                kv.cacheLayer(),
+                kv.blockTable(),
+                kv.blockCfg(),
+                kv.blockStride());
         return true;
     }
 

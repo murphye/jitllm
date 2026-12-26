@@ -78,6 +78,9 @@ public final class MuseGlimmerPlanProvider implements TornadoPlanProvider {
                                 + " fragments or Metal SIMD-group matrices");
     }
 
+    private static final Set<DataType> DEQUANTIZING_MMA_WEIGHTS =
+            EnumSet.of(DataType.Q4_0, DataType.Q4_1, DataType.Q4_K, DataType.Q6_K);
+
     @Override
     public Optional<BatchPrefillWorkspace> batchPrefillWorkspace(
             DataType weights,
@@ -86,6 +89,7 @@ public final class MuseGlimmerPlanProvider implements TornadoPlanProvider {
             ExecutionPolicy policy,
             boolean fp16Cache) {
         return TensorCoreSupport.isTensorCoreCapableBackend()
+                        && DEQUANTIZING_MMA_WEIGHTS.contains(weights)
                 ? Optional.of(
                         MuseGlimmerLayersBatchPrefillMMA.workspace(
                                 (MuseGlimmerConfiguration) config, weights, batchSize, policy))

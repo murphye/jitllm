@@ -119,6 +119,13 @@ public final class TornadoWorkspace {
             wrapValueCacheFP16; // Optional half-precision value cache (see StorageOptions); null
 
     // unless enabled.
+
+    /**
+     * Optional split sliding-ring + per-layer global FP16 key/value cache for hybrid sliding-window
+     * architectures; {@code null} for flat-cache families.
+     */
+    public HybridPagedKvCache hybridKv;
+
     // @formatter:off
     /**
      * The normalized activation, quantized per block of 32 for the packed-integer projections: four

@@ -188,6 +188,36 @@ public final class CpuOperations {
         }
     }
 
+    /**
+     * {@link #rope} from per-pair base inverse frequencies ({@code headSize / 2} floats) rather
+     * than a full {@code contextLength × headSize / 2} table, computing {@code cos(position *
+     * invFreq[pair])} and {@code sin(position * invFreq[pair])} identically to {@code
+     * RopeFrequencies.precomputeFreqsCis}.
+     */
+    public static void ropeWithInverseFrequencies(
+            FloatTensor query,
+            FloatTensor key,
+            FloatTensor invFreq,
+            int position,
+            int dim,
+            int kvDim,
+            int headSize) {
+        for (int i = 0; i < dim; i += 2) {
+            int pair = (i % headSize) / 2;
+            float val = position * invFreq.getFloat(pair);
+            float fcr = (float) Math.cos(val);
+            float fci = (float) Math.sin(val);
+            int rotn = i < kvDim ? 2 : 1;
+            for (int v = 0; v < rotn; v++) {
+                FloatTensor vec = v == 0 ? query : key;
+                float v0 = vec.getFloat(i);
+                float v1 = vec.getFloat(i + 1);
+                vec.setFloat(i, v0 * fcr - v1 * fci);
+                vec.setFloat(i + 1, v0 * fci + v1 * fcr);
+            }
+        }
+    }
+
     /** {@code KvAppend} — write this step's key and value into the retained store. */
 
     /**
@@ -271,6 +301,59 @@ public final class CpuOperations {
                         // get the attention weight for this timestep
                         float a = scores.getFloat(attOffset + t);
                         // accumulate the weighted value into xb
+                        out.saxpyInPlace(xbOffset, valueCache, vOffset, valueHeadDim, a);
+                    }
+                });
+    }
+
+    /**
+     * {@link #attention} over a ring-buffered key/value cache holding {@code cacheCapacity}
+     * positions: logical timestep {@code t} lives at {@code t % cacheCapacity}. Bit-identical to
+     * {@link #attention} whenever {@code cacheCapacity >= min(position + 1, window)}.
+     */
+    public static void attentionRing(
+            FloatTensor query,
+            FloatTensor keyCache,
+            FloatTensor valueCache,
+            FloatTensor scores,
+            FloatTensor out,
+            int position,
+            AttentionShape shape,
+            int cacheCapacity) {
+        int kvDim = shape.kvDim();
+        int kvMul = shape.kvMul();
+        int contextLength = shape.contextLength();
+        int queryHeadStride = shape.queryHeadStride();
+        int keyHeadStride = shape.keyHeadStride();
+        int keyDotLength = shape.keyDotLength();
+        int valueHeadDim = shape.valueHeadDim();
+
+        Parallel.parallelFor(
+                0,
+                shape.heads(),
+                h -> {
+                    int qOffset = h * queryHeadStride;
+                    int attOffset = h * contextLength;
+                    int windowStart = shape.windowStart(position);
+                    int span = position - windowStart + 1;
+
+                    for (int t = windowStart; t <= position; t++) {
+                        int slot = t % cacheCapacity;
+                        int keyCacheOffset = slot * kvDim + (h / kvMul) * keyHeadStride;
+                        float score = query.dot(qOffset, keyCache, keyCacheOffset, keyDotLength);
+                        score = shape.scaleScore(score);
+                        scores.setFloat(attOffset + (t - windowStart), score);
+                    }
+
+                    scores.softmaxInPlace(attOffset, span);
+
+                    int xbOffset = h * valueHeadDim;
+                    out.fillInPlace(xbOffset, valueHeadDim, 0f);
+
+                    for (int t = windowStart; t <= position; t++) {
+                        int slot = t % cacheCapacity;
+                        int vOffset = slot * kvDim + (h / kvMul) * valueHeadDim;
+                        float a = scores.getFloat(attOffset + (t - windowStart));
                         out.saxpyInPlace(xbOffset, valueCache, vOffset, valueHeadDim, a);
                     }
                 });

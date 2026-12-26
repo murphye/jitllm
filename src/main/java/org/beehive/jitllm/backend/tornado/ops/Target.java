@@ -18,6 +18,7 @@
 package org.beehive.jitllm.backend.tornado.ops;
 
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
+import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.BlasLtPrefillOptions;
 import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.NativePrefillSupport;
 import org.beehive.jitllm.runtime.backend.DeviceCapabilities;
 import org.beehive.jitllm.runtime.backend.DeviceCapability;
@@ -47,5 +48,28 @@ public record Target(ExecutionPolicy policy, DeviceCapabilities capabilities) {
         return policy.nativeLibraries()
                 && supports(DeviceCapability.TENSOR_CORE_MMA)
                 && NativePrefillSupport.cublasAvailable();
+    }
+
+    /**
+     * Whether cuBLASLt (on CUDA) or hipBLASLt (on HIP) can run here: native libraries allowed,
+     * tensor/matrix cores, BLASLt enabled, and the library loads.
+     */
+    public boolean blasLt() {
+        return policy.nativeLibraries()
+                && supports(DeviceCapability.TENSOR_CORE_MMA)
+                && BlasLtPrefillOptions.enabled()
+                && NativePrefillSupport.blasLtAvailable();
+    }
+
+    /**
+     * Whether opt-in OCP FP8 E4M3FN cuBLASLt/hipBLASLt prefill can run here: {@link #blasLt()},
+     * {@link DeviceCapability#FP8_MATRIX_CORES}, FP8 enabled by option, and the library supports
+     * OCP E4M3FN kernels on this device.
+     */
+    public boolean fp8BlasLt() {
+        return blasLt()
+                && supports(DeviceCapability.FP8_MATRIX_CORES)
+                && BlasLtPrefillOptions.fp8Enabled()
+                && NativePrefillSupport.fp8BlasLtAvailable();
     }
 }

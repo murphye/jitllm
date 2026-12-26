@@ -53,7 +53,7 @@ import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
  * <p>Example: Llama's layer before attention is one {@link #NORM} step ({@code batch_attn_rms}, its
  * {@code _apply}) and one {@link #QKV} step ({@code qkvProj}).
  */
-abstract class TensorCoreSteps implements Instance {
+public abstract class TensorCoreSteps implements Instance {
 
     /** Threads per row of the RMS reductions. */
     static final int RMS_LOCAL_SIZE = 256;
@@ -91,7 +91,7 @@ abstract class TensorCoreSteps implements Instance {
     static final Fusion RESIDUAL = Fusion.of("residual add", RESIDUAL_ADD);
 
     /** The fusion table of every tensor-core implementation, longest first. */
-    static final List<Fusion> FUSIONS =
+    public static final List<Fusion> FUSIONS =
             List.of(QKV, GATE_UP_SWIGLU, ADD_NORM, DOWN_ADD, GATE_UP, PROJECTION, NORM, RESIDUAL);
 
     static TensorRole role(Operation op) {
@@ -135,7 +135,7 @@ abstract class TensorCoreSteps implements Instance {
      */
     private final Map<String, MatMul> producers = new LinkedHashMap<>();
 
-    TensorCoreSteps(KernelContext context) {
+    protected TensorCoreSteps(KernelContext context) {
         this.context = context;
     }
 
@@ -209,7 +209,7 @@ abstract class TensorCoreSteps implements Instance {
     }
 
     /** The weights of the step's projections, in order. */
-    static TornadoTensor[] weights(Step step, Operands operands) {
+    protected static TornadoTensor[] weights(Step step, Operands operands) {
         List<MatMul> matMuls = step.matMuls();
         TornadoTensor[] weights = new TornadoTensor[matMuls.size()];
         for (int i = 0; i < weights.length; i++) {

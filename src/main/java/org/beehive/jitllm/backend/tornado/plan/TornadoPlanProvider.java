@@ -195,6 +195,22 @@ public interface TornadoPlanProvider {
     }
 
     /**
+     * Same as {@link #batchPrefillWorkspace(DataType, Configuration, int, ExecutionPolicy,
+     * boolean)}, with a metadata-verified flag stating whether every per-layer projection uses
+     * {@code weights} uniformly (so specialized uniform-quant prefill plans match runtime
+     * eligibility in preflight).
+     */
+    default Optional<BatchPrefillWorkspace> batchPrefillWorkspace(
+            DataType weights,
+            boolean uniformLayerProjections,
+            Configuration config,
+            int batchSize,
+            ExecutionPolicy policy,
+            boolean fp16Cache) {
+        return batchPrefillWorkspace(weights, config, batchSize, policy, fp16Cache);
+    }
+
+    /**
      * Why this family's batched prefill cannot be built for {@code c}, with either key/value cache,
      * or empty when it can. Asked only for a batched prefill on a device backend.
      */
@@ -245,9 +261,9 @@ public interface TornadoPlanProvider {
     }
 
     /**
-     * The batched-prefill chunk this family runs by default on {@code backend} for {@code
-     * weights}, when the caller chose none: {@code fallback}, the chunk every backend runs, unless
-     * the family measured better.
+     * The batched-prefill chunk this family runs by default on {@code backend} for {@code weights},
+     * when the caller chose none: {@code fallback}, the chunk every backend runs, unless the family
+     * measured better.
      */
     default int defaultPrefillBatch(DataType weights, BackendId backend, int fallback) {
         return fallback;

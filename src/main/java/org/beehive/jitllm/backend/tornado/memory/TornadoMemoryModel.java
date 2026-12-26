@@ -290,9 +290,8 @@ public final class TornadoMemoryModel {
         // The layers that actually hold key/value entries, which is every layer for every family
         // but qwen35 — where it is one in four, and the layer count would predict four times the
         // store that is allocated. Gemma 4's layers differ in width and some share a cache, and
-        // hybrid sliding-window families can keep sliding layers in a bounded ring buffer beside
-        // per-layer global arrays, so the configuration states the total key/value elements
-        // allocated.
+        // Muse Glimmer keeps its sliding-window layers in a bounded ring buffer beside per-layer
+        // global arrays, so the configuration states the total key/value elements allocated.
         // Block-rounded, and for a shared pool sized for every session plus its scratch block:
         // the pool is what the device holds, and it is reserved whether or not the sessions open.
         long kvElements = config.keyValueElements(effectiveKv, policy.prefillBatchSize());
@@ -354,14 +353,17 @@ public final class TornadoMemoryModel {
 
         // ── batch staging, only when a batched capacity is configured ────────
         if (ExecutionMode.of(policy) == ExecutionMode.BATCH_PREFILL_DECODE) {
+            long batchStaging =
+                    prefill.isPresent() && prefill.get().replacesBatchStaging()
+                            ? prefill.get().stagingBytes()
+                            : batchStagingBytes(config, policy.prefillBatchSize())
+                                    + config.additionalBatchWorkspaceBytes(
+                                            policy.prefillBatchSize());
             components.add(
                     new MemoryComponent(
                             "batch staging",
                             BufferClass.BATCH_STAGING,
-                            (batchStagingBytes(config, policy.prefillBatchSize())
-                                            + config.additionalBatchWorkspaceBytes(
-                                                    policy.prefillBatchSize()))
-                                    * planCopies,
+                            batchStaging * planCopies,
                             1,
                             0L));
         }

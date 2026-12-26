@@ -78,6 +78,11 @@ public class MemoryPreflightMuseGlimmerTest {
             };
 
     private static Path writeSyntheticMuseGlimmerGguf(int slidingWindow) throws IOException {
+        return writeSyntheticMuseGlimmerGguf(slidingWindow, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K);
+    }
+
+    private static Path writeSyntheticMuseGlimmerGguf(int slidingWindow, int attnType, int ffnType)
+            throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         u32(out, 0x46554747);
         u32(out, 3);
@@ -101,14 +106,46 @@ public class MemoryPreflightMuseGlimmerTest {
         kvStringArray(out, "tokenizer.ggml.tokens", new String[] {"<bos>", "<eos>", "a", "b"});
 
         tensorInfo(out, "token_embd.weight", new long[] {6656, 202048}, GGML_TYPE_Q4_K, 0);
-        tensorInfo(out, "blk.0.attn_q.weight", new long[] {6656, 4096}, GGML_TYPE_Q4_K, 0);
-        tensorInfo(out, "blk.0.ffn_gate.weight", new long[] {6656, 19968}, GGML_TYPE_Q4_K, 0);
+        tensorInfo(out, "blk.0.attn_q.weight", new long[] {6656, 4096}, attnType, 0);
+        tensorInfo(out, "blk.0.ffn_gate.weight", new long[] {6656, 19968}, ffnType, 0);
         out.writeBytes(new byte[64]);
 
         Path file = Files.createTempFile("muse-glimmer-preflight-", ".gguf");
         file.toFile().deleteOnExit();
         Files.write(file, out.toByteArray());
         return file;
+    }
+
+    @Test
+    public void mixedQ4kAndQ6kProjectionsFailUniformCheckAndAvoidLtStagingOverride()
+            throws Exception {
+        int ggmlQ6K = 14;
+        Path pureQ4k = writeSyntheticMuseGlimmerGguf(2048, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K);
+        Path mixedQ4kQ6k = writeSyntheticMuseGlimmerGguf(2048, GGML_TYPE_Q4_K, ggmlQ6K);
+        assertEquals(DataType.Q4_K, ModelLoader.describe(mixedQ4kQ6k, -1).weightType());
+        assertTrue(ModelLoader.allLayerProjectionsHaveType(pureQ4k, DataType.Q4_K));
+        assertFalse(ModelLoader.allLayerProjectionsHaveType(mixedQ4kQ6k, DataType.Q4_K));
+        var mixedCfg = ModelLoader.describe(mixedQ4kQ6k, 4096).configuration();
+        TornadoDevices.building(
+                SIMULATED_CUDA,
+                () -> {
+                    ExecutionPolicy nativeBatched =
+                            ExecutionPolicy.builder()
+                                    .phaseStrategy(ExecutionPolicy.PhaseStrategy.PREFILL_DECODE)
+                                    .prefillBatchSize(512)
+                                    .nativeLibraries(true)
+                                    .build();
+                    var provider =
+                            new org.beehive.jitllm.backend.tornado.plan.MuseGlimmerPlanProvider();
+                    var nonUniform =
+                            provider.batchPrefillWorkspace(
+                                    DataType.Q4_K, false, mixedCfg, 512, nativeBatched, true);
+                    assertTrue(nonUniform.isPresent());
+                    assertFalse(
+                            "mixed Q4_K/Q6_K must not select BLASLt staging override",
+                            nonUniform.get().replacesBatchStaging());
+                    return null;
+                });
     }
 
     @Test

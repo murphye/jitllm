@@ -211,6 +211,9 @@ public final class TornadoDevices {
                 capabilities.add(DeviceCapability.TENSOR_CORE_MMA);
                 capabilities.add(DeviceCapability.INT8_TENSOR_CORE_MMA);
             }
+            if (sm >= 89) {
+                capabilities.add(DeviceCapability.FP8_MATRIX_CORES);
+            }
             // Support only: the shuffle-reducing FP16 matrix-vector kernels compute correct
             // results on CUDA, which the CPU-parity gates check for every FP16 family. Whether to
             // PREFER them is a workload question and is not decided here -- see
@@ -279,6 +282,7 @@ public final class TornadoDevices {
         }
         return Set.of(
                 DeviceCapability.TENSOR_CORE_MMA,
+                DeviceCapability.FP8_MATRIX_CORES,
                 DeviceCapability.PACKED_INTEGER_DOT,
                 DeviceCapability.WARP_SHUFFLE,
                 DeviceCapability.SUBGROUP_SHUFFLE_32,

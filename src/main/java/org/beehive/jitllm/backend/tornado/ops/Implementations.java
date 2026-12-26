@@ -21,6 +21,7 @@ import java.util.List;
 import org.beehive.jitllm.backend.tornado.ops.jit.DequantizingTensorCoreMatMul;
 import org.beehive.jitllm.backend.tornado.ops.jit.Fp16TensorCoreMatMul;
 import org.beehive.jitllm.backend.tornado.ops.jit.TensorCoreMatMul;
+import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.BlasLtDequantizingMatMul;
 import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.CublasDequantizingMatMul;
 import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.CublasFp16MatMul;
 import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.CublasMatMul;
@@ -40,7 +41,10 @@ public final class Implementations {
             List.of(new CublasFp16MatMul(), new Fp16TensorCoreMatMul());
 
     private static final List<Implementation> DEQUANTIZING_TENSOR_CORE_PREFILL =
-            List.of(new CublasDequantizingMatMul(), new DequantizingTensorCoreMatMul());
+            List.of(
+                    new BlasLtDequantizingMatMul(),
+                    new CublasDequantizingMatMul(),
+                    new DequantizingTensorCoreMatMul());
 
     /** The batched prefill on a tensor-core GPU: cuBLAS, then the JIT tensor-core GEMM. */
     public static List<Implementation> tensorCorePrefill() {

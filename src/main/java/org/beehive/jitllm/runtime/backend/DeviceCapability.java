@@ -161,6 +161,14 @@ public final class DeviceCapability {
 
     public static final DeviceCapability PACKED_HALF2_MATH = of("packed-half2-math");
 
+    /**
+     * Hardware OCP FP8 E4M3FN matrix multiplication is supported via cuBLASLt/hipBLASLt: NVIDIA
+     * Ada/Hopper/Blackwell ({@code sm_89+}) and AMD RDNA4 ({@code gfx12xx}). Withheld on Ampere
+     * ({@code sm_80}), RDNA3 ({@code gfx11xx}), and CDNA3 ({@code gfx942}, which uses FNUZ FP8
+     * rather than OCP E4M3FN).
+     */
+    public static final DeviceCapability FP8_MATRIX_CORES = of("fp8-matrix-cores");
+
     private final String name;
 
     private DeviceCapability(String name) {

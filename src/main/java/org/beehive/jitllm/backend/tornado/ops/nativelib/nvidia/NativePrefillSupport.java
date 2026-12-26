@@ -20,16 +20,18 @@ package org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.ops.Target;
 import org.beehive.jitllm.backend.tornado.ops.nativelib.LibraryProbe;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import uk.ac.manchester.tornado.api.common.LibraryTaskDescriptor;
 import uk.ac.manchester.tornado.api.runtime.TornadoRuntimeProvider;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
-import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
-import org.beehive.jitllm.runtime.backend.BackendId;
 import uk.ac.manchester.tornado.cublas.provider.CuBlasLibraryProvider;
+import uk.ac.manchester.tornado.cublas.provider.CuBlasLtLibraryProvider;
 import uk.ac.manchester.tornado.cublas.provider.HipBlasLibraryProvider;
+import uk.ac.manchester.tornado.cublas.provider.HipBlasLtLibraryProvider;
 import uk.ac.manchester.tornado.cudnn.CuDnn;
 import uk.ac.manchester.tornado.cudnn.provider.CuDnnLibraryProvider;
 import uk.ac.manchester.tornado.runtime.common.TornadoXPUDevice;
@@ -121,6 +123,29 @@ public final class NativePrefillSupport {
     /** Whether cuBLAS can be reached from this process at all. */
     public static boolean cublasAvailable() {
         return Probe.CUBLAS;
+    }
+
+    /**
+     * Whether cuBLASLt (on CUDA) or hipBLASLt (on HIP) can be reached from this process at all.
+     * Both share TornadoVM's {@code CuBlasLt} task descriptor API.
+     */
+    public static boolean blasLtAvailable() {
+        return Probe.BLAS_LT;
+    }
+
+    /**
+     * Whether the installed cuBLASLt/hipBLASLt library reports hardware OCP FP8 E4M3FN support.
+     * Uses TornadoVM's {@code supportsFP8()} probe when available, falling back to {@link
+     * #blasLtAvailable()} on older TornadoVM releases where {@code Target.fp8BlasLt()} still gates
+     * on {@code DeviceCapability.FP8_MATRIX_CORES}.
+     */
+    public static boolean fp8BlasLtAvailable() {
+        return Probe.FP8_BLAS_LT;
+    }
+
+    /** Whether AMD ROCm hipBLASLt is available on an active HIP device. */
+    public static boolean hipBlasLtAvailable() {
+        return Probe.HIP && Probe.BLAS_LT;
     }
 
     /** The cuBLAS the TornadoVM binding, and the cuDNN builds it pairs with, load. */
@@ -424,6 +449,49 @@ public final class NativePrefillSupport {
          */
         private static final boolean CUDNN =
                 !HIP && LibraryProbe.loads(CuDnnLibraryProvider::isAvailable);
+
+        /**
+         * Whether cuBLASLt (on CUDA) or hipBLASLt (on HIP) can be reached. On HIP, delegates to
+         * {@link HipBlasLtLibraryProvider#isAvailable()}; on CUDA, calls {@code
+         * CuBlasLtLibraryProvider.isAvailable()} when present in TornadoVM, falling back to {@code
+         * CUBLAS && cublasLtResolvable()} on TornadoVM 8.3.1.
+         */
+        private static final boolean BLAS_LT =
+                HIP ? LibraryProbe.loads(HipBlasLtLibraryProvider::isAvailable) : probeCudaBlasLt();
+
+        /**
+         * Whether hardware OCP FP8 E4M3FN matmul is supported by the active BLASLt provider.
+         * Invokes {@code supportsFP8()} when present in TornadoVM, otherwise falls back to {@link
+         * #BLAS_LT}.
+         */
+        private static final boolean FP8_BLAS_LT = BLAS_LT && probeBlasLtFp8(HIP);
+
+        private static boolean probeCudaBlasLt() {
+            Boolean direct = invokeStaticBoolean(CuBlasLtLibraryProvider.class, "isAvailable");
+            if (direct != null) {
+                return direct;
+            }
+            return CUBLAS && cublasLtResolvable();
+        }
+
+        private static boolean probeBlasLtFp8(boolean hip) {
+            Class<?> provider =
+                    hip ? HipBlasLtLibraryProvider.class : CuBlasLtLibraryProvider.class;
+            Boolean direct = invokeStaticBoolean(provider, "supportsFP8");
+            return direct == null || direct;
+        }
+
+        private static Boolean invokeStaticBoolean(Class<?> owner, String methodName) {
+            try {
+                var m = owner.getMethod(methodName);
+                Object result = m.invoke(null);
+                return result instanceof Boolean b ? b : null;
+            } catch (NoSuchMethodException e) {
+                return null;
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                return Boolean.FALSE;
+            }
+        }
 
         private static boolean hip() {
             try {

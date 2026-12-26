@@ -61,11 +61,14 @@ public final class MuseGlimmerActivation implements ActivationTaskGraph {
         KernelContext context = new KernelContext();
         TaskGraph g = new TaskGraph(name);
         if (lastPrefillGraph != null) {
-            g.consumeFromDevice(
-                    lastPrefillGraph,
-                    ws.wrapKeyCacheFP16,
-                    ws.wrapValueCacheFP16,
-                    ws.wrapBlockTable);
+            if (config.slidingWindowLayerCount() > 0) {
+                ws.hybridKv.consumeSlidingFrom(
+                        g, GraphNames.batchPrefillLayer(config.lastSlidingWindowLayer()));
+            }
+            if (config.globalLayerCount() > 0) {
+                ws.hybridKv.consumeGlobalBlockTableFrom(
+                        g, GraphNames.batchPrefillLayer(config.lastGlobalLayer()));
+            }
         }
         g.transferToDevice(DataTransferMode.EVERY_EXECUTION, ws.embeddingX);
         decode(g, context, embedding, ws.embeddingX, ws.wrapX);
@@ -79,7 +82,12 @@ public final class MuseGlimmerActivation implements ActivationTaskGraph {
                 config.rmsNormEps());
         g.persistOnDevice(ws.wrapX);
         if (lastPrefillGraph != null) {
-            g.persistOnDevice(ws.wrapKeyCacheFP16, ws.wrapValueCacheFP16, ws.wrapBlockTable);
+            if (config.slidingWindowLayerCount() > 0) {
+                ws.hybridKv.persistSlidingOnDevice(g);
+            }
+            if (config.globalLayerCount() > 0) {
+                ws.hybridKv.persistGlobalBlockTableOnDevice(g);
+            }
         }
         this.graph = g.snapshot();
     }

@@ -73,7 +73,10 @@ are scaled and then soft-capped at 20. The tokenizer is byte-level BPE under the
 template always writes a system message, and the model addresses each message to a recipient:
 reasoning `to=self`, the answer `to=user`. `-Djitllm.museglimmer.reasoningEffort` selects `low`,
 `medium`, `high` or `xhigh` (the template's default). The text model is supported; its
-separate vision projector and draft model are not. It runs Q4_K.
+separate vision projector and draft model are not. It runs Q4_K. Sliding-window layers share one
+ring-buffered FP16 key/value cache addressed through a wrapping block table and global layers each
+keep their own array, so contexts up to the model's full 1,048,576-token window fit inside `int`
+array addressing and under 32 GB of device memory.
 
 Mistral 5 (`nemochonk`, the `NemoChonk-Nano-95B-A7B` files llama.cpp converts) runs on the CPU
 and on CUDA (`NemochonkPlanProvider`), where the prompt is prefilled in chunks on the tensor cores

@@ -182,4 +182,20 @@ public class DecisionSessionRewindTest {
         seen[0] = true;
         assertTrue(consumer.cancellationRequested());
     }
+
+    @Test
+    public void museGlimmer1MRingGuardsSharedPrefixOnCpuAndGpu() {
+        var museGlimmer1M =
+                new org.beehive.jitllm.model.museglimmer.MuseGlimmerConfiguration(
+                        "Q8_0", 6656, 19968, 52, 32, 2, 128, 262144, 1_048_576, 1_048_576, 1e-5f,
+                        500000f, 2048, 4, 0.25f, 20f);
+        List<List<Integer>> shortBranches = List.of(List.of(10, 11), List.of(12, 13));
+        // CPU ring (2048) evicts slot 1 once a 2-token branch follows a 2048-token prefix.
+        assertFalse(DecisionSession.canSharePrefix(museGlimmer1M, 2048, shortBranches, false, 1));
+        // GPU ring at batch 512 has 640+ slots of headroom beyond the 2048 window.
+        assertTrue(DecisionSession.canSharePrefix(museGlimmer1M, 2048, shortBranches, true, 512));
+        // A 700-token prior branch exceeds even the GPU batch ring slack.
+        List<List<Integer>> longPrior = List.of(Collections.nCopies(700, 1), List.of(12, 13));
+        assertFalse(DecisionSession.canSharePrefix(museGlimmer1M, 2048, longPrior, true, 512));
+    }
 }

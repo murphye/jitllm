@@ -142,8 +142,11 @@ public class MuseGlimmerModelLoader
 
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(MuseGlimmerConfiguration config) {
-        return RopeFrequencies.precomputeFreqsCis(
-                config.contextLength(), config.headSize(), config.ropeTheta());
+        // Store the headSize/2 base inverse frequencies instead of a contextLength x headSize/2
+        // cos/sin table (which reaches 512 MiB at 1M context); kernels compute cos/sin(pos * freq).
+        return new Pair<>(
+                RopeFrequencies.precomputeInverseFrequencies(config.headSize(), config.ropeTheta()),
+                new float[1]);
     }
 
     @Override

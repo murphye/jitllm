@@ -40,6 +40,21 @@ public final class RopeFrequencies {
     }
 
     /**
+     * One inverse frequency per rotated pair ({@code headSize / 2} floats): {@code
+     * theta^(-2i/headSize)} computed in double and narrowed to float, matching {@link
+     * #precomputeFreqsCis}. A million-token context would otherwise materialize 512 MiB of sine and
+     * cosine tables on the host and upload them to the device.
+     */
+    public static float[] precomputeInverseFrequencies(int headSize, double theta) {
+        assert headSize % 2 == 0;
+        float[] invFreq = new float[headSize / 2];
+        for (int i = 0; i < headSize; i += 2) {
+            invFreq[i / 2] = (float) (1.0 / Math.pow(theta, i / (double) headSize));
+        }
+        return invFreq;
+    }
+
+    /**
      * The table with each pair's base frequency divided by its entry in {@code freqFactors}, as
      * llama.cpp applies a GGUF's {@code rope_freqs.weight} tensor ({@code ggml_rope_ext}'s {@code
      * freq_factors}). That tensor is how a GGUF carries Llama 3.1/3.2's "llama3" long-context

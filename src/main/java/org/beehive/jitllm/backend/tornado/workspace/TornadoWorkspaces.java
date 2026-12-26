@@ -20,6 +20,9 @@ package org.beehive.jitllm.backend.tornado.workspace;
 import org.beehive.jitllm.backend.tornado.kv.TornadoKvStore;
 import org.beehive.jitllm.runtime.kv.KvLease;
 import org.beehive.jitllm.runtime.kv.KvStorage;
+import org.beehive.jitllm.runtime.memory.HybridPagedKvLayout;
+import org.beehive.jitllm.runtime.memory.KeyValueAddressing;
+import org.beehive.jitllm.runtime.memory.KeyValueReservation;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
@@ -84,10 +87,95 @@ public final class TornadoWorkspaces {
 
     /** An identity-mapped block table: logical block i is physical block i. */
     public static void identityBlockTable(TornadoWorkspace workspace, int blocks) {
-        workspace.wrapBlockTable = new IntArray(blocks);
+        workspace.wrapBlockTable = identityBlockTableArray(blocks);
+    }
+
+    private static IntArray identityBlockTableArray(int blocks) {
+        IntArray table = new IntArray(blocks);
         for (int b = 0; b < blocks; b++) {
-            workspace.wrapBlockTable.set(b, b);
+            table.set(b, b);
         }
+        return table;
+    }
+
+    /** A wrapping block table for a sliding-window ring: logical block b maps to b % ring. */
+    private static IntArray slidingRingBlockTableArray(int logicalBlocks, int ringBlocks) {
+        IntArray table = new IntArray(logicalBlocks);
+        for (int b = 0; b < logicalBlocks; b++) {
+            table.set(b, b % ringBlocks);
+        }
+        return table;
+    }
+
+    /**
+     * Allocates a {@link HybridPagedKvCache} on {@code workspace} matching {@code layout} and
+     * {@code prefillBatchSize}, validating array sizes against {@link
+     * KeyValueAddressing#MAX_ARRAY_ELEMENTS}. Also publishes the global identity table on {@code
+     * workspace.wrapBlockTable} when global layers exist.
+     */
+    public static HybridPagedKvCache hybridPagedKeyValueFP16(
+            TornadoWorkspace workspace,
+            HybridPagedKvLayout layout,
+            int prefillBatchSize,
+            boolean fp16Cache) {
+        int blockSize = layout.privateBlockSize();
+        int blocksPerSeq = layout.blocksPerSequence(blockSize);
+        long globalElementsPerLayer = layout.globalElementsPerLayer(blockSize);
+        long slidingElements = layout.slidingElements(prefillBatchSize, blockSize);
+
+        if (globalElementsPerLayer > KeyValueAddressing.MAX_ARRAY_ELEMENTS
+                || slidingElements > KeyValueAddressing.MAX_ARRAY_ELEMENTS) {
+            throw new IllegalArgumentException(
+                    KeyValueAddressing.tooLongMessage(
+                            layout.contextLength(),
+                            layout.largestAddressablePrivateContext(
+                                    KeyValueReservation.BLOCK_SIZE_TOKENS, prefillBatchSize)));
+        }
+
+        IntArray globalTable =
+                layout.globalLayers() > 0 ? identityBlockTableArray(blocksPerSeq) : null;
+        workspace.wrapBlockTable = globalTable;
+
+        IntArray slidingTable =
+                layout.slidingLayers() > 0
+                        ? slidingRingBlockTableArray(
+                                blocksPerSeq, layout.slidingRingBlocks(prefillBatchSize, blockSize))
+                        : null;
+
+        HalfFloatArray[] globalK = null;
+        HalfFloatArray[] globalV = null;
+        HalfFloatArray slidingK = null;
+        HalfFloatArray slidingV = null;
+        if (fp16Cache) {
+            if (layout.globalLayers() > 0) {
+                globalK = new HalfFloatArray[layout.globalLayers()];
+                globalV = new HalfFloatArray[layout.globalLayers()];
+                for (int g = 0; g < layout.globalLayers(); g++) {
+                    globalK[g] = zeroedHalfFloats((int) globalElementsPerLayer);
+                    globalV[g] = zeroedHalfFloats((int) globalElementsPerLayer);
+                }
+            }
+            if (slidingElements > 0) {
+                slidingK = zeroedHalfFloats((int) slidingElements);
+                slidingV = zeroedHalfFloats((int) slidingElements);
+            }
+        }
+
+        int blockCfg = layout.blockConfig(blockSize);
+        HybridPagedKvCache cache =
+                new HybridPagedKvCache(
+                        slidingK,
+                        slidingV,
+                        slidingTable,
+                        blockCfg,
+                        layout.slidingBlockStride(blockSize),
+                        globalK,
+                        globalV,
+                        globalTable,
+                        blockCfg,
+                        layout.globalBlockStride(blockSize));
+        workspace.hybridKv = cache;
+        return cache;
     }
 
     /** A session's own zeroed FP32 key/value pair. */

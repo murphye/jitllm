@@ -32,6 +32,7 @@ import org.beehive.jitllm.backend.tornado.scheduling.SchedulerType;
 import org.beehive.jitllm.backend.tornado.scheduling.SplitKvAttentionPolicy;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.backend.tornado.workspace.HybridPagedKvCache;
 import org.beehive.jitllm.inference.state.MuseGlimmerState;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.inference.weights.MuseGlimmerLayerWeights;
@@ -97,6 +98,11 @@ public class MuseGlimmerLayers
     private static final int LAYERS_PER_GRAPH =
             Math.max(1, Integer.getInteger("jitllm.museglimmer.layersPerGraph", 13));
 
+    /** The decode graph that holds {@code layerIndex} when the stack starts at layer 0. */
+    static String graphNameForLayer(int layerIndex) {
+        return GraphNames.layer(layerIndex - layerIndex % LAYERS_PER_GRAPH);
+    }
+
     private final QuantizedProjections projections;
     private final MuseGlimmerLayerWeights<TornadoTensor> extra;
 
@@ -151,24 +157,93 @@ public class MuseGlimmerLayers
         return appendFFNLayer(null, layerIndex);
     }
 
+    private boolean hasSlidingInRange(int from, int to) {
+        for (int i = from; i <= to; i++) {
+            if (config.isSlidingWindowLayer(i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasGlobalInRange(int from, int to) {
+        for (int i = from; i <= to; i++) {
+            if (!config.isSlidingWindowLayer(i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String previousGraphWithSliding(int graphFirst) {
+        int step = layersPerGraph();
+        for (int start = graphFirst - step; start >= firstLayer; start -= step) {
+            int end = Math.min(start + step, endLayer(config.numberOfLayers())) - 1;
+            if (hasSlidingInRange(start, end)) {
+                return layerGraphName(start);
+            }
+        }
+        return null;
+    }
+
+    private String previousGraphWithGlobal(int graphFirst) {
+        int step = layersPerGraph();
+        for (int start = graphFirst - step; start >= firstLayer; start -= step) {
+            int end = Math.min(start + step, endLayer(config.numberOfLayers())) - 1;
+            if (hasGlobalInRange(start, end)) {
+                return layerGraphName(start);
+            }
+        }
+        return null;
+    }
+
     @Override
     protected TaskGraph appendFFNLayer(TaskGraph existing, int l) {
+        var ws = state.workspace;
         TaskGraph graph = existing != null ? existing : new TaskGraph(layerGraphName(l));
         if (opensGraph(l)) {
             graph.consumeFromDevice(
-                    l == firstLayer ? activationGraph() : layerGraphName(l - 1),
-                    state.workspace.wrapX);
+                    l == firstLayer ? activationGraph() : layerGraphName(l - 1), ws.wrapX);
             bindShared(graph, l);
+            int graphLast = Math.min(l + layersPerGraph(), endLayer(config.numberOfLayers())) - 1;
+            if (hasSlidingInRange(l, graphLast)) {
+                String prevSliding = previousGraphWithSliding(l);
+                if (prevSliding == null) {
+                    bindFirstSlidingCache(graph);
+                } else {
+                    ws.hybridKv.consumeSlidingFrom(graph, prevSliding);
+                }
+            }
+            if (hasGlobalInRange(l, graphLast)) {
+                String prevGlobal = previousGraphWithGlobal(l);
+                if (prevGlobal == null) {
+                    bindFirstGlobalBlockTable(graph);
+                } else {
+                    ws.hybridKv.consumeGlobalBlockTableFrom(graph, prevGlobal);
+                }
+            }
+        }
+        if (!config.isSlidingWindowLayer(l)) {
+            bindGlobalLayerCache(graph, l, config.globalLayerIndex(l));
         }
         bindWeights(graph, l);
         String p = layerTaskPrefix(l);
         attention(graph, p, l);
         feedForward(graph, p, l);
         if (opensGraph(l + 1) || l == endLayer(config.numberOfLayers()) - 1) {
-            graph.persistOnDevice(
-                    state.workspace.wrapX,
-                    state.workspace.wrapKeyCacheFP16,
-                    state.workspace.wrapValueCacheFP16);
+            int graphFirst = l - (l - firstLayer) % layersPerGraph();
+            graph.persistOnDevice(ws.wrapX);
+            if (hasSlidingInRange(graphFirst, l)) {
+                ws.hybridKv.persistSlidingOnDevice(graph);
+            }
+            if (hasGlobalInRange(graphFirst, l)) {
+                ws.hybridKv.persistGlobalBlockTableOnDevice(graph);
+                for (int gl = graphFirst; gl <= l; gl++) {
+                    if (!config.isSlidingWindowLayer(gl)) {
+                        ws.hybridKv.persistGlobalLayerOnDevice(graph, config.globalLayerIndex(gl));
+                    }
+                }
+            }
         }
         return graph;
     }
@@ -220,11 +295,9 @@ public class MuseGlimmerLayers
         return all.toArray();
     }
 
-    /** The rotary tables, uploaded once and passed along the graphs. */
+    /** The per-pair RoPE inverse frequencies, uploaded once and passed along the graphs. */
     protected Object[] frequencies() {
-        return new Object[] {
-            weights.freq_cis_realFlat.asFloatArray(), weights.freq_cis_imagFlat.asFloatArray()
-        };
+        return new Object[] {weights.freq_cis_realFlat.asFloatArray()};
     }
 
     protected void bindShared(TaskGraph graph, int l) {
@@ -233,27 +306,29 @@ public class MuseGlimmerLayers
             graph.transferToDevice(DataTransferMode.EVERY_EXECUTION, ws.positionHolder);
             graph.transferToDevice(DataTransferMode.FIRST_EXECUTION, scratch());
             graph.transferToDevice(DataTransferMode.FIRST_EXECUTION, frequencies());
-            bindCache(graph);
         } else {
             String previous = layerGraphName(l - 1);
             graph.consumeFromDevice(previous, scratch());
             graph.consumeFromDevice(previous, frequencies());
-            graph.consumeFromDevice(
-                    previous,
-                    ws.positionHolder,
-                    ws.wrapKeyCacheFP16,
-                    ws.wrapValueCacheFP16,
-                    ws.wrapBlockTable);
+            graph.consumeFromDevice(previous, ws.positionHolder);
         }
     }
 
-    /** The key/value cache and its block table, as the first layer gets them. */
-    protected void bindCache(TaskGraph graph) {
-        var ws = state.workspace;
-        graph.transferToDevice(
-                DataTransferMode.FIRST_EXECUTION, ws.wrapKeyCacheFP16, ws.wrapValueCacheFP16);
-        // Every execution: acquiring or releasing a lease rewrites the block table.
-        graph.transferToDevice(DataTransferMode.EVERY_EXECUTION, ws.wrapBlockTable);
+    /**
+     * The shared sliding-window ring cache and block table, as the first sliding graph gets them.
+     */
+    protected void bindFirstSlidingCache(TaskGraph graph) {
+        state.workspace.hybridKv.transferSlidingToDevice(graph);
+    }
+
+    /** The identity block table of the global layers, as the first global graph gets it. */
+    protected void bindFirstGlobalBlockTable(TaskGraph graph) {
+        state.workspace.hybridKv.transferGlobalBlockTableToDevice(graph);
+    }
+
+    /** Global layer {@code l}'s own full-context key/value pair. */
+    protected void bindGlobalLayerCache(TaskGraph graph, int l, int globalIndex) {
+        state.workspace.hybridKv.transferGlobalLayerToDevice(graph, globalIndex);
     }
 
     /** {@code out = w * x}, {@code x} quantized first where the projections read it so. */
@@ -296,6 +371,10 @@ public class MuseGlimmerLayers
         projections.matvec(graph, p + "attn_v", ws.wrapV, weights.wvLayered[l], dim, kvDim);
         projections.matvec(
                 graph, p + "attn_gate", ws.wrapAttnGate, extra.outputGate()[l], dim, qDim);
+        HybridPagedKvCache.LayerSlice kv =
+                sliding
+                        ? ws.hybridKv.sliceForSliding(config.slidingWindowLayerIndex(l))
+                        : ws.hybridKv.sliceForGlobal(config.globalLayerIndex(l));
         graph.task(
                 p + "qk_norm_cache",
                 MuseGlimmerKernels::normRotateCache,
@@ -307,18 +386,17 @@ public class MuseGlimmerLayers
                 extra.queryNorm()[l].asFloatArray(),
                 extra.keyNorm()[l].asFloatArray(),
                 weights.freq_cis_realFlat.asFloatArray(),
-                weights.freq_cis_imagFlat.asFloatArray(),
-                ws.wrapKeyCacheFP16,
-                ws.wrapValueCacheFP16,
+                kv.keyCache(),
+                kv.valueCache(),
                 config.numberOfHeads(),
                 config.numberOfKeyValueHeads(),
                 config.headSize(),
                 config.rmsNormEps(),
                 sliding ? 1 : 0,
-                keyValueLayer(l),
-                ws.wrapBlockTable,
-                state.kvBlockCfg,
-                state.kvBlockStride);
+                kv.cacheLayer(),
+                kv.blockTable(),
+                kv.blockCfg(),
+                kv.blockStride());
         int splits = splits();
         int window = sliding ? config.slidingWindow() : Integer.MAX_VALUE;
         if (matrixAttention()) {
@@ -327,18 +405,18 @@ public class MuseGlimmerLayers
                     WindowAttentionKernels::decodeSplitSimdgroupHeads128Window,
                     context,
                     ws.wrapQ,
-                    ws.wrapKeyCacheFP16,
-                    ws.wrapValueCacheFP16,
+                    kv.keyCache(),
+                    kv.valueCache(),
                     ws.wrapAttSplit,
                     config.numberOfHeads(),
                     config.headSize(),
                     kvDim,
                     config.kvMul(),
                     ws.positionHolder,
-                    keyValueLayer(l),
-                    ws.wrapBlockTable,
-                    state.kvBlockCfg,
-                    state.kvBlockStride,
+                    kv.cacheLayer(),
+                    kv.blockTable(),
+                    kv.blockCfg(),
+                    kv.blockStride(),
                     splits,
                     window);
         } else {
@@ -349,18 +427,18 @@ public class MuseGlimmerLayers
                         WindowAttentionKernels::decodeSplitHead128Window,
                         context,
                         ws.wrapQ,
-                        ws.wrapKeyCacheFP16,
-                        ws.wrapValueCacheFP16,
+                        kv.keyCache(),
+                        kv.valueCache(),
                         ws.wrapAttSplit,
                         config.numberOfHeads(),
                         config.headSize(),
                         kvDim,
                         config.kvMul(),
                         ws.positionHolder,
-                        keyValueLayer(l),
-                        ws.wrapBlockTable,
-                        state.kvBlockCfg,
-                        state.kvBlockStride,
+                        kv.cacheLayer(),
+                        kv.blockTable(),
+                        kv.blockCfg(),
+                        kv.blockStride(),
                         splitsArgument,
                         config.slidingWindow());
             } else {
@@ -369,18 +447,18 @@ public class MuseGlimmerLayers
                         LaneAttentionPolicy.kernel(config.headSize()),
                         context,
                         ws.wrapQ,
-                        ws.wrapKeyCacheFP16,
-                        ws.wrapValueCacheFP16,
+                        kv.keyCache(),
+                        kv.valueCache(),
                         ws.wrapAttSplit,
                         config.numberOfHeads(),
                         config.headSize(),
                         kvDim,
                         config.kvMul(),
                         ws.positionHolder,
-                        keyValueLayer(l),
-                        ws.wrapBlockTable,
-                        state.kvBlockCfg,
-                        state.kvBlockStride,
+                        kv.cacheLayer(),
+                        kv.blockTable(),
+                        kv.blockCfg(),
+                        kv.blockStride(),
                         splitsArgument);
             }
         }

@@ -180,6 +180,9 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
      */
     private final boolean wholePlanTokens;
 
+    /** Whether any stage past stage 0 reads host-staged per-chunk session buffers. */
+    private final boolean laterStageReadsBatchStaging;
+
     /**
      * Where each stage's layers start: as {@code --tensor-split} shares them, or else so that the
      * device holding the most weight bytes holds as few as it can (see {@link
@@ -240,6 +243,14 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
         var prepacking = new Runnable[stageCount];
 
         int[] bounds = stageBounds(model, split, layers);
+        boolean laterBatchStaging = false;
+        for (int s = 1; s < stageCount; s++) {
+            if (ForwardPlanFactory.stageNeedsBatchStaging(model, bounds[s], bounds[s + 1])) {
+                laterBatchStaging = true;
+                break;
+            }
+        }
+        this.laterStageReadsBatchStaging = laterBatchStaging;
         this.transport = PipelineTransport.create(split.transport(), devices);
         this.ownership = new StageOwnership(transport);
         try {
@@ -651,6 +662,7 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
                 workspace.wrapXBatch.clear();
                 workspace.batchStartPosHolder.init(0);
                 workspace.batchStartPosHolder.set(CHUNK_SLOT, stage.state().kvSlot);
+                stage.state().syncStageChunkControls(new int[] {0, 0, stage.state().kvSlot});
             }
         }
         if (batched) {
@@ -678,6 +690,7 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
         int[] chunk = state.workspace.batchStartPosHolder.toHeapArray();
         for (Stage stage : stages) {
             stageControls(chunk, stage.state().workspace.batchStartPosHolder, stage.state().kvSlot);
+            stage.state().syncStageChunkControls(chunk);
         }
         transport.execute(plans, prefillGraphs, TornadoVMMasterPlan.CUDA_GRAPHS);
     }
@@ -699,6 +712,7 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
                     chunk,
                     stages[s].state().workspace.batchStartPosHolder,
                     stages[s].state().kvSlot);
+            stages[s].state().syncStageChunkControls(chunk);
             refreshNarrow(s, plans[s]);
         }
         transport.execute(plans, narrowPrefillGraphs, TornadoVMMasterPlan.CUDA_GRAPHS);
@@ -725,7 +739,7 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
 
     @Override
     public boolean overlapsPrefillChunks() {
-        return batched && stages.length > 1;
+        return batched && stages.length > 1 && !laterStageReadsBatchStaging;
     }
 
     // @formatter:off
@@ -780,6 +794,7 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
                     State stageState = stages[stage].state();
                     stageControls(
                             chunk, stageState.workspace.batchStartPosHolder, stageState.kvSlot);
+                    stageState.syncStageChunkControls(chunk);
                     try {
                         // A chunk of up to the narrow family's rows takes it, as a single one does.
                         boolean narrow = chunk[1] <= narrowPrefillRows;
@@ -814,8 +829,16 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
         executeToken();
         State last = stages[stages.length - 1].state();
         // A token sampled on the device is in the last stage's state; the loop reads the
-        // session's.
+        // session's. Publish the final hidden state back too when the caller asked for it.
         state.workspace.sampledToken.set(0, last.workspace.sampledToken.get(0));
+        if (state.executionPolicy().hiddenStateToHost()
+                && state.workspace.wrapX != null
+                && last.workspace.wrapX != null) {
+            int n = Math.min(state.workspace.wrapX.getSize(), last.workspace.wrapX.getSize());
+            for (int i = 0; i < n; i++) {
+                state.workspace.wrapX.set(i, last.workspace.wrapX.get(i));
+            }
+        }
         return last.workspace.wrapLogits;
     }
 
@@ -831,6 +854,7 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
             Object[] recurrent = stageState.recurrentDeviceBuffers();
             if (recurrent.length > 0) {
                 plans[s].withGraph(stages[s].recurrentStateGraph()).transferToDevice(recurrent);
+                plans[s].withAllGraphs();
             }
         }
     }

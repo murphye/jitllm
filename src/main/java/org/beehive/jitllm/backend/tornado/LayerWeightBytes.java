@@ -90,6 +90,10 @@ final class LayerWeightBytes {
             for (Object o : list) {
                 sum += all(o, seen);
             }
+        } else if (value instanceof Record record) {
+            for (RecordComponent component : record.getClass().getRecordComponents()) {
+                sum += all(read(component, record), seen);
+            }
         }
         return sum;
     }

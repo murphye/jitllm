@@ -1130,7 +1130,18 @@ public class Qwen35FFNLayers
                     layerIndex == firstLayer
                             ? activationGraphName
                             : outputGraphName(layerIndex - 1);
-            layer.consumeFromDevice(predecessor, qwen35State.workspace.wrapX);
+            boolean frameCarrier =
+                    layerIndex == firstLayer
+                            && firstLayer > 0
+                            && frame() != null
+                            && frame().stageCarrier() != null;
+            if (frameCarrier) {
+                layer.consumeFromDevice(predecessor, frame().stageCarrier());
+                layer.transferToDevice(
+                        DataTransferMode.FIRST_EXECUTION, qwen35State.workspace.wrapX);
+            } else {
+                layer.consumeFromDevice(predecessor, qwen35State.workspace.wrapX);
+            }
             configureLayerDataTransfers(layer, layerIndex);
         }
         transferLayerWeights(layer, layerIndex);
@@ -2536,7 +2547,16 @@ public class Qwen35FFNLayers
             }
             if (frame() != null) {
                 layer.transferToDevice(DataTransferMode.EVERY_EXECUTION, frame().perExecution());
-                layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, frame().scratch());
+                Object carrier = firstLayer > 0 ? frame().stageCarrier() : null;
+                Object[] frameScratch =
+                        carrier == null
+                                ? frame().scratch()
+                                : java.util.Arrays.stream(frame().scratch())
+                                        .filter(buf -> buf != carrier)
+                                        .toArray();
+                if (frameScratch.length > 0) {
+                    layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, frameScratch);
+                }
             }
             // The recurrent state persists across tokens and is updated in place, so it is
             // uploaded once — zeroed — and never read back. Uploading it every execution would

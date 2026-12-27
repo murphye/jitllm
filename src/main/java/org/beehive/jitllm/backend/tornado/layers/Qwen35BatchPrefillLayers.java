@@ -2288,7 +2288,17 @@ public class Qwen35BatchPrefillLayers
                 layerIndex == firstLayer
                         ? GraphNames.PREFILL_ACTIVATION
                         : family.batchLayer(layerIndex - 1);
-        layer.consumeFromDevice(predecessor, state.workspace.wrapXBatch);
+        boolean frameCarrier =
+                layerIndex == firstLayer
+                        && firstLayer > 0
+                        && frame() != null
+                        && frame().stageCarrier() != null;
+        if (frameCarrier) {
+            layer.consumeFromDevice(predecessor, frame().stageCarrier());
+            layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, state.workspace.wrapXBatch);
+        } else {
+            layer.consumeFromDevice(predecessor, state.workspace.wrapXBatch);
+        }
         configureTransfers(layer, layerIndex, predecessor);
         transferLayerWeights(layer, layerIndex);
 
@@ -2363,9 +2373,12 @@ public class Qwen35BatchPrefillLayers
                 state.workspace.wrapXBatch,
                 keyStore(),
                 valueStore(),
-                state.workspace.wrapBlockTable,
                 state.workspace.wrapConvState,
                 state.workspace.wrapDeltaState);
+        int firstAttn = firstAttentionLayer();
+        if (firstAttn < 0 || layerIndex >= firstAttn) {
+            layer.persistOnDevice(state.workspace.wrapBlockTable);
+        }
         if (frame != null) {
             layer.persistOnDevice(frame.persisted());
         }
@@ -3348,13 +3361,28 @@ public class Qwen35BatchPrefillLayers
                 layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, feedForward.scratch());
             }
             if (frame() != null) {
-                layer.transferToDevice(DataTransferMode.EVERY_EXECUTION, frame().perExecution());
-                layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, frame().scratch());
+                Object[] perExec = frame().batchPerExecutionAt(layerIndex, firstLayer, endLayer);
+                if (perExec.length > 0) {
+                    layer.transferToDevice(DataTransferMode.EVERY_EXECUTION, perExec);
+                }
+                Object carrier = firstLayer > 0 ? frame().stageCarrier() : null;
+                Object[] frameScratch =
+                        carrier == null
+                                ? frame().scratch()
+                                : java.util.Arrays.stream(frame().scratch())
+                                        .filter(buf -> buf != carrier)
+                                        .toArray();
+                if (frameScratch.length > 0) {
+                    layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, frameScratch);
+                }
             }
             layer.transferToDevice(
                     DataTransferMode.EVERY_EXECUTION, state.workspace.batchStartPosHolder);
-            layer.transferToDevice(
-                    DataTransferMode.EVERY_EXECUTION, state.workspace.wrapBlockTable);
+            int firstAttn = firstAttentionLayer();
+            if (firstAttn < 0 || layerIndex == firstAttn) {
+                layer.transferToDevice(
+                        DataTransferMode.EVERY_EXECUTION, state.workspace.wrapBlockTable);
+            }
             layer.transferToDevice(
                     DataTransferMode.FIRST_EXECUTION,
                     context,
@@ -3432,12 +3460,26 @@ public class Qwen35BatchPrefillLayers
                     keyStore(),
                     valueStore(),
                     state.workspace.batchStartPosHolder);
-            layer.consumeFromDevice(predecessor, state.workspace.wrapBlockTable);
+            int firstAttn = firstAttentionLayer();
+            if (firstAttn == layerIndex) {
+                layer.transferToDevice(
+                        DataTransferMode.EVERY_EXECUTION, state.workspace.wrapBlockTable);
+            } else if (firstAttn < 0 || layerIndex > firstAttn) {
+                layer.consumeFromDevice(predecessor, state.workspace.wrapBlockTable);
+            }
             if (feedForward != null) {
                 layer.consumeFromDevice(predecessor, feedForward.scratch());
             }
             if (frame() != null) {
-                layer.consumeFromDevice(predecessor, frame().perExecution());
+                Object[] perExec = frame().batchPerExecutionAt(layerIndex, firstLayer, endLayer);
+                if (perExec.length > 0) {
+                    layer.transferToDevice(DataTransferMode.EVERY_EXECUTION, perExec);
+                }
+                Object[] consumed =
+                        frame().batchPerExecutionConsumedAt(layerIndex, firstLayer, endLayer);
+                if (consumed.length > 0) {
+                    layer.consumeFromDevice(predecessor, consumed);
+                }
                 layer.consumeFromDevice(predecessor, frame().scratch());
             }
             if (state.workspace.wrapQ8ActBatch != null) {
@@ -3476,6 +3518,16 @@ public class Qwen35BatchPrefillLayers
                 layer.consumeFromDevice(predecessor, state.workspace.wrapQ8SplitPartial);
             }
         }
+    }
+
+    /** First full-attention layer in this stage's range, or -1 if this stage is all recurrent. */
+    private int firstAttentionLayer() {
+        for (int l = firstLayer; l < endLayer; l++) {
+            if (!config.isRecurrentLayer(l)) {
+                return l;
+            }
+        }
+        return -1;
     }
 
     /** Lanes of the 32-query tensor-core attention's workgroup. */

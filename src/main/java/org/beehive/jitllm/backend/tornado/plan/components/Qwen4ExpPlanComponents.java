@@ -31,11 +31,13 @@ import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
+import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.model.qwen4exp.Qwen4Exp;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 /**
@@ -186,5 +188,17 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
     @Override
     public AbstractLogitsTaskGraph decodeLogits(String previousGraphId) {
         return singleTokenLogits(previousGraphId);
+    }
+
+    /** Between pipeline stages {@code qwen4exp} carries its hyper-connection residual streams. */
+    @Override
+    public FloatArray stageCarrier(State stageState) {
+        return ((Qwen4ExpState) stageState).workspace.wrapHcResidual;
+    }
+
+    /** A chunk's hyper-connection residual streams across pipeline stages. */
+    @Override
+    public FloatArray batchStageCarrier(State stageState) {
+        return ((Qwen4ExpState) stageState).workspace.wrapHcResidualBatch;
     }
 }

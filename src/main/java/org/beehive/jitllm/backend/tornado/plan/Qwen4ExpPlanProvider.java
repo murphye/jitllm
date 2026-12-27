@@ -22,12 +22,14 @@ import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35MoeBatchFeedForward;
+import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpExpertStaging;
 import org.beehive.jitllm.backend.tornado.plan.components.Qwen4ExpPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.scheduling.BatchPrefillGemmPolicy;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.model.Model;
+import org.beehive.jitllm.model.qwen4exp.Qwen4Exp;
 import org.beehive.jitllm.runtime.model.ArchitectureId;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import org.beehive.jitllm.runtime.tensor.DataType;
@@ -83,11 +85,60 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
         return false;
     }
 
+    /**
+     * Every stage's layers are built from a range, single-token and batched alike; the
+     * hyper-connection residual streams cross between stages ({@link
+     * Qwen4ExpPlanComponents#stageCarrier} and {@link Qwen4ExpPlanComponents#batchStageCarrier}).
+     */
     @Override
     public Optional<String> splitUnsupported(DataType weights, ExecutionPolicy policy, int stages) {
-        return stages > 1
-                ? Optional.of("qwen4exp's hyper-connection residual is not handed between stages")
-                : Optional.empty();
+        if (stages > 1 && Qwen4ExpExpertStaging.applies()) {
+            return Optional.of(
+                    "qwen4exp pipeline splitting does not support unified-memory expert staging;"
+                            + " pass -Djitllm.qwen4exp.stageExperts=false to disable expert"
+                            + " staging when splitting across devices");
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Shares the session's host-staged token info across stages, and shares the PLE embedding
+     * buffers only with the stage that owns the PLE layer so other stages never read a shared batch
+     * buffer concurrently during overlapped prefill.
+     */
+    @Override
+    public State stageState(
+            Model model, State session, int firstLayer, int endLayer, int prefillBatchSize) {
+        State stage =
+                TornadoPlanProvider.super.stageState(
+                        model, session, firstLayer, endLayer, prefillBatchSize);
+        if (session.workspace.wrapQwen4TokenInfo != null) {
+            stage.workspace.wrapQwen4TokenInfo = session.workspace.wrapQwen4TokenInfo;
+        }
+        boolean stageHasPle =
+                model instanceof Qwen4Exp qwen4
+                        && qwen4.hyperparameters().hasPle()
+                        && qwen4.hyperparameters().pleLayer() >= firstLayer
+                        && qwen4.hyperparameters().pleLayer() < endLayer;
+        if (stageHasPle && session.workspace.wrapPleEmbedding != null) {
+            stage.workspace.wrapPleEmbedding = session.workspace.wrapPleEmbedding;
+        }
+        if (stageHasPle && session.workspace.wrapPleEmbeddingBatch != null) {
+            stage.workspace.wrapPleEmbeddingBatch = session.workspace.wrapPleEmbeddingBatch;
+        }
+        return stage;
+    }
+
+    @Override
+    public boolean stageNeedsBatchStaging(Model model, int firstLayer, int endLayer) {
+        if (firstLayer == 0) {
+            return true;
+        }
+        if (model instanceof Qwen4Exp qwen4 && qwen4.hyperparameters().hasPle()) {
+            int pleLayer = qwen4.hyperparameters().pleLayer();
+            return pleLayer >= firstLayer && pleLayer < endLayer;
+        }
+        return false;
     }
 
     @Override

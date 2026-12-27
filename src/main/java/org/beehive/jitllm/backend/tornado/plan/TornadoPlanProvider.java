@@ -140,6 +140,16 @@ public interface TornadoPlanProvider {
         return stage;
     }
 
+    /**
+     * Whether a pipeline stage covering {@code [firstLayer, endLayer)} reads host-staged per-chunk
+     * session buffers (such as {@code qwen4exp}'s PLE n-gram embedding table). Stages beyond stage
+     * 0 only need overlapped chunk execution disabled when they depend on those shared session
+     * buffers.
+     */
+    default boolean stageNeedsBatchStaging(Model model, int firstLayer, int endLayer) {
+        return firstLayer == 0;
+    }
+
     // ── What this family's layers can build ───────────────────────────────────
 
     /**

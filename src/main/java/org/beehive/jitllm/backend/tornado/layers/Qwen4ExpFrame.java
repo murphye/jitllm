@@ -806,6 +806,47 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
     }
 
     @Override
+    public Object[] batchPerExecutionAt(int layerIndex, int firstLayer, int endLayer) {
+        if (!batch) {
+            return layerIndex == firstLayer ? perExecution() : new Object[0];
+        }
+        int firstSparse = firstSparseLayer(firstLayer, endLayer);
+        boolean uploadPle = pleAt(layerIndex);
+        boolean uploadDense = indexBlocks > 0 && layerIndex == firstSparse;
+        if (uploadPle && uploadDense) {
+            return new Object[] {pleEmbedding, ws.wrapIndexDenseRows};
+        }
+        if (uploadPle) {
+            return new Object[] {pleEmbedding};
+        }
+        if (uploadDense) {
+            return new Object[] {ws.wrapIndexDenseRows};
+        }
+        return new Object[0];
+    }
+
+    @Override
+    public Object[] batchPerExecutionConsumedAt(int layerIndex, int firstLayer, int endLayer) {
+        if (!batch) {
+            return layerIndex > firstLayer ? perExecution() : new Object[0];
+        }
+        int firstSparse = firstSparseLayer(firstLayer, endLayer);
+        if (indexBlocks > 0 && firstSparse >= 0 && layerIndex > firstSparse) {
+            return new Object[] {ws.wrapIndexDenseRows};
+        }
+        return new Object[0];
+    }
+
+    private int firstSparseLayer(int firstLayer, int endLayer) {
+        for (int l = firstLayer; l < endLayer; l++) {
+            if (selects(l)) {
+                return l;
+            }
+        }
+        return -1;
+    }
+
+    @Override
     public Object[] recurrent() {
         if (indexBlocks > 0) {
             return new Object[] {pleHistory, ws.wrapIndexRing, ws.wrapIndexBlockKeys};
@@ -819,6 +860,11 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             return new Object[] {residual, pleHistory, ws.wrapIndexRing, ws.wrapIndexBlockKeys};
         }
         return new Object[] {residual, pleHistory};
+    }
+
+    @Override
+    public FloatArray stageCarrier() {
+        return residual;
     }
 
     @Override

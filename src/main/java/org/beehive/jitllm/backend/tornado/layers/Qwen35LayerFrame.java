@@ -130,6 +130,23 @@ public interface Qwen35LayerFrame {
     Object[] perExecution();
 
     /**
+     * Per-chunk host-staged buffers to upload at {@code layerIndex} in a batched prefill stage
+     * covering {@code [firstLayer, endLayer)}. Uploading each buffer at the first layer whose tasks
+     * actually read it ensures narrow-family refreshes target a graph that owns its device buffer.
+     */
+    default Object[] batchPerExecutionAt(int layerIndex, int firstLayer, int endLayer) {
+        return layerIndex == firstLayer ? perExecution() : new Object[0];
+    }
+
+    /**
+     * Per-chunk host-staged buffers that {@code layerIndex} consumes from the preceding layer graph
+     * within {@code [firstLayer, endLayer)}.
+     */
+    default Object[] batchPerExecutionConsumedAt(int layerIndex, int firstLayer, int endLayer) {
+        return layerIndex > firstLayer ? perExecution() : new Object[0];
+    }
+
+    /**
      * The subset of {@link #scratch} a sequence carries from one token to the next, like the
      * delta-net state: the decode graphs take it from the last batch-prefill graph, through the
      * decode activation, rather than allocating their own.
@@ -140,6 +157,14 @@ public interface Qwen35LayerFrame {
 
     /** The subset of {@link #scratch} later graphs read, persisted by each layer graph. */
     Object[] persisted();
+
+    /**
+     * Buffer crossing pipeline stage boundaries in place of {@code wrapX} / {@code wrapXBatch}, or
+     * {@code null} when the frame does not replace the default stage carrier.
+     */
+    default uk.ac.manchester.tornado.api.types.arrays.FloatArray stageCarrier() {
+        return null;
+    }
 
     /** Whether the delta-net readout is gated by a logistic rather than a SiLU. */
     boolean logisticDeltaNetGate();

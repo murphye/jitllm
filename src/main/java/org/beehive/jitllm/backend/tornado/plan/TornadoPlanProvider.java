@@ -17,11 +17,14 @@
  */
 package org.beehive.jitllm.backend.tornado.plan;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
 import org.beehive.jitllm.backend.tornado.layers.BatchDecodeLayers;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
+import org.beehive.jitllm.backend.tornado.memory.SpeculativeMemoryFootprint;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
 import org.beehive.jitllm.inference.state.State;
@@ -267,5 +270,15 @@ public interface TornadoPlanProvider {
      */
     default int defaultPrefillBatch(DataType weights, BackendId backend, int fallback) {
         return fallback;
+    }
+
+    /**
+     * Metadata-only device memory footprint for any configured speculative drafter attached to this
+     * family's batched plan, or {@link SpeculativeMemoryFootprint#NONE} when disabled or
+     * ineligible.
+     */
+    default SpeculativeMemoryFootprint speculativeMemoryFootprint(
+            Configuration config, Path modelFile, ExecutionPolicy policy) throws IOException {
+        return SpeculativeMemoryFootprint.NONE;
     }
 }

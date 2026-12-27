@@ -17,12 +17,16 @@
  */
 package org.beehive.jitllm.backend.tornado.plan.components;
 
+import java.util.Optional;
 import org.beehive.jitllm.backend.tornado.TornadoVMMasterPlanBatchPrefillDecode;
 import org.beehive.jitllm.backend.tornado.layers.ActivationTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.BatchPrefillTransformerLayerTaskGraphs;
 import org.beehive.jitllm.backend.tornado.layers.TransformerLayerTaskGraphs;
 import org.beehive.jitllm.backend.tornado.plan.BatchPrefillDecodeForwardPlan;
 import org.beehive.jitllm.backend.tornado.plan.layout.BatchPrefillDecodeForwardTaskGraphLayout;
+import org.beehive.jitllm.backend.tornado.speculative.SpeculativePlanExtension;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
+import org.beehive.jitllm.model.Model;
 
 // @formatter:off
 /**
@@ -58,4 +62,14 @@ public interface BatchPrefillDecodeForwardPlanComponents
     TransformerLayerTaskGraphs batchDecodeTransformerLayers();
 
     BatchPrefillTransformerLayerTaskGraphs batchPrefillTransformerLayers(int batchSize);
+
+    /**
+     * Optional speculative decoding extension for this plan, initialized before batched prefill
+     * layers are built so prefill layers can wire hidden-state feature taps into {@link
+     * TornadoWorkspace#speculative}.
+     */
+    default Optional<SpeculativePlanExtension> prepareSpeculativeExtension(
+            Model model, int batchSize, TornadoWorkspace workspace) {
+        return Optional.empty();
+    }
 }

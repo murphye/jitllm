@@ -40,6 +40,7 @@ import org.beehive.jitllm.backend.tornado.ops.Target;
 import org.beehive.jitllm.backend.tornado.ops.WorkPlan;
 import org.beehive.jitllm.backend.tornado.plan.UnifiedMemoryWeights;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
+import org.beehive.jitllm.backend.tornado.speculative.FeatureTapSink;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.inference.weights.tornado.TornadoWeights;
 import org.beehive.jitllm.model.Configuration;
@@ -396,6 +397,23 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
         int kvLayer = layerIndex - firstLayer;
 
         atLayerStart(batchPrefillLayer, layerIndex);
+
+        FeatureTapSink tap =
+                state.workspace.speculative != null
+                        ? state.workspace.speculative.featureTap().orElse(null)
+                        : null;
+        if (tap != null && tap.tapsLayer(layerIndex)) {
+            int prevTap = tap.previousTappedLayer(layerIndex);
+            String prevGraph = prevTap >= 0 ? family.batchPrefillLayer(prevTap) : null;
+            tap.emitPrefillTap(
+                    batchPrefillLayer,
+                    layerIndex,
+                    prevGraph,
+                    context,
+                    state.workspace.wrapXBatch,
+                    state.workspace.batchStartPosHolder,
+                    dim);
+        }
 
         // ── Attention Block ────────────────────────────────────────────────────
         // RMS norm, then Q, K and V in ONE tensor-core GEMM → packed [q|k|v] rows: no grid
@@ -769,8 +787,16 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
         WorkerGrid attnWorker =
                 WorkerGridFactory.genericWorker(batchSize * nHeads * attnLocal, attnLocal);
 
+        FeatureTapSink tap =
+                state.workspace.speculative != null
+                        ? state.workspace.speculative.featureTap().orElse(null)
+                        : null;
         for (int i = firstLayer; i < endLayer; i++) {
             String p = family.batchPrefillLayer(i) + ".";
+            if (tap != null && tap.tapsLayer(i)) {
+                tap.registerPrefillTapGrid(
+                        scheduler, family.batchPrefillLayer(i), i, batchSize, dim);
+            }
             scheduler.addWorkerGrid(p + "batch_rope_kv", ropeWorker);
             addFamilyTaskGrids(scheduler, p, i);
             if (tcAttention != null) {

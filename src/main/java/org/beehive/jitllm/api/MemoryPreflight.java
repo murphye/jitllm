@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
+import org.beehive.jitllm.backend.tornado.memory.SpeculativeMemoryFootprint;
 import org.beehive.jitllm.backend.tornado.memory.TornadoMemoryModel;
 import org.beehive.jitllm.backend.tornado.plan.TornadoPlanRegistry;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
@@ -200,6 +201,7 @@ final class MemoryPreflight {
         // Only lowered sessions over an attached shared pool share one compiled plan; pooled KV
         // with lowering off still builds an independent legacy plan per open session.
         boolean sharedPlan = kv.pooled() && lowerable;
+        SpeculativeMemoryFootprint speculative = speculativeFootprint(model, modelFile, policy);
         return TornadoMemoryModel.predict(
                 weights,
                 config,
@@ -211,7 +213,19 @@ final class MemoryPreflight {
                         ? workspace(model, modelFile, weightType, options, policy)
                         : java.util.Optional.empty(),
                 prepackScratchBytes(modelFile, model.architecture(), policy),
-                sharedPlan);
+                sharedPlan,
+                speculative);
+    }
+
+    /** Metadata-only device memory footprint for an active speculative drafter, if any. */
+    private static SpeculativeMemoryFootprint speculativeFootprint(
+            ModelLoader.Description model, Path modelFile, ExecutionPolicy policy)
+            throws IOException {
+        var provider = TornadoPlanRegistry.provider(model.architecture());
+        if (provider.isEmpty()) {
+            return SpeculativeMemoryFootprint.NONE;
+        }
+        return provider.get().speculativeMemoryFootprint(model.configuration(), modelFile, policy);
     }
 
     /**

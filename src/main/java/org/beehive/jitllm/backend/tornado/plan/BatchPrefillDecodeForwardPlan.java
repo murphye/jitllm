@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import org.beehive.jitllm.backend.tornado.kernels.RecurrentStateKernels;
 import org.beehive.jitllm.backend.tornado.layers.AbstractLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.ActivationTaskGraph;
@@ -29,6 +30,7 @@ import org.beehive.jitllm.backend.tornado.layers.PrefillFamily;
 import org.beehive.jitllm.backend.tornado.layers.TransformerLayerTaskGraphs;
 import org.beehive.jitllm.backend.tornado.plan.components.BatchPrefillDecodeForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.layout.BatchPrefillDecodeForwardTaskGraphLayout;
+import org.beehive.jitllm.backend.tornado.speculative.SpeculativePlanExtension;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.model.Model;
 import uk.ac.manchester.tornado.api.GridScheduler;
@@ -79,6 +81,9 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
     /** The graph that zeroes the recurrent state on the device, or -1 if the family keeps none. */
     private final int recurrentResetGraph;
 
+    /** Optional speculative decoding extension appended after the core graphs; null when off. */
+    private final SpeculativePlanExtension speculativeExtension;
+
     /** The task graph name of {@link #recurrentResetGraph}. */
     static final String RECURRENT_RESET_GRAPH = "recurrentStateReset";
 
@@ -92,6 +97,11 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
             TornadoWorkspace workspace) {
         super(workspace.prepacker);
         int N = model.configuration().numberOfLayers();
+
+        // Optional speculative decoding extension: initialized BEFORE building prefill layers so
+        // prefill layers can wire hidden-state feature taps into workspace.speculative.
+        Optional<SpeculativePlanExtension> specExt =
+                components.prepareSpeculativeExtension(model, batchSize, workspace);
 
         List<ImmutableTaskGraph> inference = new ArrayList<>(2 * N + 3);
         GridScheduler scheduler = new GridScheduler();
@@ -180,18 +190,32 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
         inference.add(logits.getImmutableTaskGraph());
         logits.updateGridScheduler(scheduler);
 
-        // Last, so every index above is unchanged: it runs only when a session resets.
+        // Last among core graphs, so every index above is unchanged: it runs only on reset.
         FloatArray[] recurrent = recurrentState(workspace);
+        int recurrentRelIdx = -1;
         if (recurrent.length > 0) {
+            recurrentRelIdx = inference.size();
             inference.add(
                     recurrentReset(recurrent, batchLayers.getLastLayerTaskGraphID(), scheduler));
+        }
+
+        // Optional speculative decoding graphs appended at tail after core prefill/decode/reset.
+        SpeculativePlanExtension builtSpec = null;
+        int speculativeRelStart = -1;
+        if (specExt.isPresent()) {
+            speculativeRelStart = inference.size();
+            builtSpec = specExt.get();
+            inference.addAll(builtSpec.buildGraphs(scheduler, speculativeRelStart));
         }
 
         // The prepacking graphs, when the plan uses weight prepacking, come first: built from the
         // weights the layer graphs above registered. The layout puts every inference index after.
         int prepackingGraphs = assembleGraphs(inference, scheduler);
-        this.recurrentResetGraph =
-                recurrent.length > 0 ? prepackingGraphs + inference.size() - 1 : -1;
+        this.recurrentResetGraph = recurrentRelIdx >= 0 ? prepackingGraphs + recurrentRelIdx : -1;
+        this.speculativeExtension =
+                builtSpec != null
+                        ? builtSpec.withBaseGraphIndex(prepackingGraphs + speculativeRelStart)
+                        : null;
         // Read from the graphs each family actually built rather than assumed to be one per
         // layer: either side may hold several layers in one graph, and every index after them
         // depends on how many there are.
@@ -217,6 +241,11 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
      */
     public int recurrentResetGraph() {
         return recurrentResetGraph;
+    }
+
+    /** Optional speculative decoding extension attached to this plan, or empty when disabled. */
+    public Optional<SpeculativePlanExtension> speculativeExtension() {
+        return Optional.ofNullable(speculativeExtension);
     }
 
     /** The recurrent state the family keeps on the device, in the order the reset clears it. */

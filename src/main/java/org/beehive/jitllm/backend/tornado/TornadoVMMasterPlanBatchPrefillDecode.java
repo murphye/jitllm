@@ -17,12 +17,15 @@
  */
 package org.beehive.jitllm.backend.tornado;
 
+import java.util.Optional;
 import org.beehive.jitllm.auxiliary.RunMetrics;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35BatchPrefillLayers;
 import org.beehive.jitllm.backend.tornado.plan.BatchPrefillDecodeForwardPlan;
 import org.beehive.jitllm.backend.tornado.plan.ForwardPlanFactory;
 import org.beehive.jitllm.backend.tornado.plan.layout.BatchPrefillDecodeForwardTaskGraphLayout;
+import org.beehive.jitllm.backend.tornado.speculative.SpeculativePlanExtension;
+import org.beehive.jitllm.inference.speculative.SpeculativeDecoder;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.backend.ExecutionInfo;
@@ -290,6 +293,10 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
      */
     @Override
     public void resetSequenceState() {
+        state.resetKvWriteEnd();
+        if (state.workspace.speculative != null) {
+            state.workspace.speculative.resetSequenceState();
+        }
         int reset = batchPrefillDecodeForwardPlan.recurrentResetGraph();
         if (reset < 0) {
             TornadoVMMasterPlan.resetSequenceState(
@@ -318,6 +325,34 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
             }
             metrics.report(g.execute());
         }
+
+        batchPrefillDecodeForwardPlan
+                .speculativeExtension()
+                .ifPresent(ext -> ext.warmUp(state, this::executeExtraGraph, CUDA_GRAPHS));
+    }
+
+    /** Optional speculative plan extension attached to this master plan. */
+    public Optional<SpeculativePlanExtension> speculativeExtension() {
+        return batchPrefillDecodeForwardPlan.speculativeExtension();
+    }
+
+    @Override
+    public Optional<SpeculativeDecoder> speculativeDecoder() {
+        return batchPrefillDecodeForwardPlan
+                .speculativeExtension()
+                .map(ext -> ext.createDecoder(this));
+    }
+
+    /**
+     * Executes an appended extension graph by index with bound worker grids and optional CUDA/HIP
+     * graph replay.
+     */
+    public TornadoExecutionResult executeExtraGraph(int graphIndex) {
+        var g = boundGraph(graphIndex);
+        if (CUDA_GRAPHS) {
+            g.withCUDAGraph();
+        }
+        return metrics.report(g.execute());
     }
 
     // @formatter:on

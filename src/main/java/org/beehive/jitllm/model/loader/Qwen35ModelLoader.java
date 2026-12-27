@@ -19,7 +19,9 @@ package org.beehive.jitllm.model.loader;
 
 import static org.beehive.jitllm.tokenizer.Vocabulary.fromTokensAndScores;
 
+import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.function.IntFunction;
 import org.beehive.jitllm.auxiliary.Pair;
@@ -612,15 +614,15 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
      * read by a task chosen from its own type, so the types need not agree. Example: a Q4_K_M file
      * holds attn_qkv as Q5_K and attn_gate as Q4_K, and reports Q5_K.
      */
-    private static DataType projectionType(
+    static DataType projectionType(
             Map<String, GGMLTensorEntry> entries, Qwen35Configuration config, boolean dense) {
-        if (config.numberOfBlocks() == 0) {
+        if (config.numberOfLayers() == 0) {
             throw new ModelLoadException(
                     DiagnosticCode.MODEL_MALFORMED.prefix() + "qwen35 file carries no blocks");
         }
         boolean allF16 = true;
         DataType kept = DataType.Q8_0;
-        for (int l = 0; l < config.numberOfBlocks(); l++) {
+        for (int l = 0; l < config.numberOfLayers(); l++) {
             String[] kinds =
                     config.isRecurrentLayer(l)
                             ? new String[] {"attn_qkv", "attn_gate", "ffn_gate", "ffn_up"}
@@ -651,5 +653,74 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
             }
         }
         return allF16 ? DataType.F16 : kept;
+    }
+
+    /**
+     * Metadata-only check that every non-F32 trunk projection across {@code 0 ..
+     * config.numberOfLayers() - 1} (attention, recurrent SSM, and dense FFN when {@code denseFfn})
+     * has storage type {@code expected}. Unlike {@link ModelLoader#allProjectionsHaveType}, this
+     * covers Qwen3.5's recurrent projections ({@code attn_qkv}, {@code attn_gate}, {@code
+     * attn_qkv_gate}, {@code ssm_out}, {@code ssm_alpha}, {@code ssm_beta}, {@code ssm_beta_alpha})
+     * so mixed files with quantized recurrent weights never skip decode-buffer sizing.
+     */
+    public static boolean allTrunkProjectionsHaveType(
+            Path ggufPath, Qwen35Configuration config, boolean denseFfn, DataType expected)
+            throws IOException {
+        GGUF gguf = GGUF.loadGGUFMetadata(ggufPath);
+        Map<String, GGUF.GGUFTensorInfo> infos = gguf.getTensorInfos();
+        boolean sawAny = false;
+        for (int l = 0; l < config.numberOfLayers(); l++) {
+            String blk = "blk." + l + ".";
+            String[] roles =
+                    config.isRecurrentLayer(l)
+                            ? (denseFfn
+                                    ? new String[] {
+                                        "attn_qkv",
+                                        "attn_gate",
+                                        "attn_qkv_gate",
+                                        "ssm_alpha",
+                                        "ssm_beta",
+                                        "ssm_beta_alpha",
+                                        "ssm_out",
+                                        "ffn_gate",
+                                        "ffn_up",
+                                        "ffn_down"
+                                    }
+                                    : new String[] {
+                                        "attn_qkv",
+                                        "attn_gate",
+                                        "attn_qkv_gate",
+                                        "ssm_alpha",
+                                        "ssm_beta",
+                                        "ssm_beta_alpha",
+                                        "ssm_out"
+                                    })
+                            : (denseFfn
+                                    ? new String[] {
+                                        "attn_q",
+                                        "attn_k",
+                                        "attn_v",
+                                        "attn_output",
+                                        "ffn_gate",
+                                        "ffn_up",
+                                        "ffn_down"
+                                    }
+                                    : new String[] {"attn_q", "attn_k", "attn_v", "attn_output"});
+            for (String role : roles) {
+                GGUF.GGUFTensorInfo info = infos.get(blk + role + ".weight");
+                if (info == null) {
+                    continue;
+                }
+                DataType type = DataTypeMapping.sourceType(info.ggmlType());
+                if (type == DataType.F32) {
+                    continue;
+                }
+                sawAny = true;
+                if (type != expected) {
+                    return false;
+                }
+            }
+        }
+        return sawAny;
     }
 }

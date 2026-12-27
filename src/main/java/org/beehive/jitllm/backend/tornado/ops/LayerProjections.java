@@ -42,13 +42,37 @@ import uk.ac.manchester.tornado.api.TaskGraph;
  */
 public abstract class LayerProjections implements Implementation {
 
+    /** Which execution mode a {@link LayerProjections} implementation runs. */
+    public enum Mode {
+        JIT,
+        CUBLAS,
+        BLAS_LT_FP16,
+        BLAS_LT_FP8
+    }
+
     /** The tasks of each projection, added by the layer class that owns the kernels. */
     public interface Tasks {
         /** Whether the layer can run {@code step}'s projection on cuBLAS. */
         boolean cublasForm(Step step);
 
+        /**
+         * Whether the layer can run {@code step}'s projection on {@code cuBLASLt}/{@code hipBLASLt}
+         * in OCP FP8 E4M3FN ({@code fp8 == true}) or FP16 ({@code fp8 == false}).
+         */
+        default boolean blasLtForm(Step step, boolean fp8) {
+            return false;
+        }
+
         /** Adds the tasks of {@code step}'s projection, on cuBLAS or on the JIT kernels. */
         void project(TaskGraph graph, Step step, Operands operands, boolean cublas);
+
+        /**
+         * Adds the tasks of {@code step}'s projection using {@code mode}. Defaults to delegating
+         * {@link Mode#CUBLAS} vs JIT to {@link #project(TaskGraph, Step, Operands, boolean)}.
+         */
+        default void project(TaskGraph graph, Step step, Operands operands, Mode mode) {
+            project(graph, step, operands, mode == Mode.CUBLAS);
+        }
 
         /**
          * Adds the worker grids of the tasks {@link #project} added for {@code step} to {@code
@@ -58,6 +82,12 @@ public abstract class LayerProjections implements Implementation {
          */
         default void addProjectionGrids(
                 GridScheduler scheduler, String graph, Step step, boolean cublas) {}
+
+        /** Mode-aware variant of {@link #addProjectionGrids}. */
+        default void addProjectionGrids(
+                GridScheduler scheduler, String graph, Step step, Mode mode) {
+            addProjectionGrids(scheduler, graph, step, mode == Mode.CUBLAS);
+        }
     }
 
     /** One projection. */
@@ -92,6 +122,11 @@ public abstract class LayerProjections implements Implementation {
     /** Whether this implementation runs the projections on cuBLAS. */
     protected abstract boolean cublas();
 
+    /** Execution mode of this implementation. */
+    protected Mode mode() {
+        return cublas() ? Mode.CUBLAS : Mode.JIT;
+    }
+
     @Override
     public List<Fusion> fusions() {
         return FUSIONS;
@@ -108,16 +143,14 @@ public abstract class LayerProjections implements Implementation {
             @Override
             public void emit(
                     TaskGraph graph, Step step, Operands operands, WeightBindings bindings) {
-                tasks.project(graph, step, operands, cublas());
+                tasks.project(graph, step, operands, mode());
                 added.add(Map.entry(graph.getTaskGraphName(), step));
             }
 
             @Override
             public void addGrids(GridScheduler scheduler) {
                 added.forEach(
-                        e ->
-                                tasks.addProjectionGrids(
-                                        scheduler, e.getKey(), e.getValue(), cublas()));
+                        e -> tasks.addProjectionGrids(scheduler, e.getKey(), e.getValue(), mode()));
             }
         };
     }

@@ -63,10 +63,12 @@ public final class WeightAmaxScanner {
         }
         return switch (tensor.dataType()) {
             case Q4_K -> q4kAmax(tensor);
+            case Q5_K -> q5kAmax(tensor);
             case Q4_0 -> q4_0Amax(tensor);
             case Q4_1 -> q4_1Amax(tensor);
             case Q6_K -> q6kAmax(tensor);
             case Q8_0 -> q8_0Amax(tensor);
+            case IQ4_XS -> iq4XsAmax(tensor);
             case F16 -> f16Amax(tensor);
             default ->
                     throw new UnsupportedOperationException(
@@ -166,6 +168,65 @@ public final class WeightAmaxScanner {
                 }
             }
             maxAbs = Math.max(maxAbs, 32.0f * d * maxScale);
+        }
+        return maxAbs;
+    }
+
+    /** Tight header-only upper bound on {@code max(|w|)} of a Q5_K tensor ({@code q in 0..31}). */
+    public static float q5kAmax(TornadoTensor tensor) {
+        MemorySegment seg = tensor.asByteArray().getSegment();
+        long blocks = seg.byteSize() / 176L;
+        float maxAbs = 0.0f;
+        for (long b = 0; b < blocks; b++) {
+            long off = b * 176L;
+            float d = Float.float16ToFloat(seg.get(LE_SHORT, off));
+            float dmin = Float.float16ToFloat(seg.get(LE_SHORT, off + 2));
+            int a = seg.get(LE_INT, off + 4);
+            int bv = seg.get(LE_INT, off + 8);
+            int c = seg.get(LE_INT, off + 12);
+            for (int j = 0; j < 4; j++) {
+                int sh = j * 8;
+                int sc = (a >>> sh) & 63;
+                int mn = (bv >>> sh) & 63;
+                float o = dmin * mn;
+                float hi = Math.abs(31.0f * d * sc - o);
+                maxAbs = Math.max(maxAbs, Math.max(Math.abs(o), hi));
+            }
+            for (int j = 0; j < 4; j++) {
+                int sh = j * 8;
+                int lo = (c >>> sh) & 0xFF;
+                int sc = (lo & 0xF) | ((((a >>> sh) & 0xFF) >>> 6) << 4);
+                int mn = (lo >>> 4) | ((((bv >>> sh) & 0xFF) >>> 6) << 4);
+                float o = dmin * mn;
+                float hi = Math.abs(31.0f * d * sc - o);
+                maxAbs = Math.max(maxAbs, Math.max(Math.abs(o), hi));
+            }
+        }
+        return maxAbs;
+    }
+
+    /**
+     * Tight header-only upper bound on {@code max(|w|)} of an IQ4_XS tensor ({@code |kvalue| <=
+     * 127}).
+     */
+    public static float iq4XsAmax(TornadoTensor tensor) {
+        MemorySegment seg = tensor.asByteArray().getSegment();
+        long blocks = seg.byteSize() / 136L;
+        float maxAbs = 0.0f;
+        for (long b = 0; b < blocks; b++) {
+            long off = b * 136L;
+            float d = Math.abs(Float.float16ToFloat(seg.get(LE_SHORT, off)));
+            int scalesH = seg.get(LE_SHORT, off + 2) & 0xFFFF;
+            int maxScale = 0;
+            for (int g = 0; g < 8; g++) {
+                int low = seg.get(ValueLayout.JAVA_BYTE, off + 4 + (g >>> 1)) & 0xFF;
+                int ls = ((low >>> ((g & 1) << 2)) & 0xF) | (((scalesH >>> (g << 1)) & 3) << 4);
+                int mag = Math.abs(ls - 32);
+                if (mag > maxScale) {
+                    maxScale = mag;
+                }
+            }
+            maxAbs = Math.max(maxAbs, 127.0f * d * maxScale);
         }
         return maxAbs;
     }

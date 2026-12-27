@@ -163,6 +163,17 @@ public interface TornadoPlanProvider {
     }
 
     /**
+     * Runtime native-library admission check evaluated only after static backend/mode checks and
+     * library-resolution guards succeed. Returns a refusal reason when the configured policy, chunk
+     * width, or active device capabilities cannot actually dispatch the family's native-library
+     * path for {@code combination}.
+     */
+    default Optional<String> nativeLibraryRuntimeUnsupported(
+            Combination combination, ExecutionPolicy policy) {
+        return Optional.empty();
+    }
+
+    /**
      * Why this family's plans cannot run on a {@code backend} device at all — in any mode, with
      * either key/value cache — or empty when they can. Asked for every plan on a device backend,
      * and for each stage's device of a model split across devices.

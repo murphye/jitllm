@@ -25,9 +25,11 @@ import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.layers.FP16Projections;
 import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
+import org.beehive.jitllm.backend.tornado.layers.Qwen35BatchPrefillLayers;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35MoeBatchFeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpExpertStaging;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
+import org.beehive.jitllm.backend.tornado.ops.Target;
 import org.beehive.jitllm.backend.tornado.plan.components.Qwen4ExpPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.scheduling.BatchPrefillGemmPolicy;
@@ -40,6 +42,7 @@ import org.beehive.jitllm.model.loader.Qwen4ExpModelLoader;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.model.qwen4exp.Qwen4Exp;
 import org.beehive.jitllm.model.qwen4exp.Qwen4ExpHyperparameters;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.model.ArchitectureId;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import org.beehive.jitllm.runtime.tensor.DataType;
@@ -178,6 +181,17 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
         return Qwen35PlanProvider.q8_0KeyValueOn(c);
     }
 
+    @Override
+    public Set<DataType> nativeLibraryWeights(BackendId backend) {
+        return Qwen35PlanProvider.nativeLibraryWeightsFor(backend, supportedDataTypes());
+    }
+
+    @Override
+    public Optional<String> nativeLibraryRuntimeUnsupported(
+            Combination combination, ExecutionPolicy policy) {
+        return Qwen35PlanProvider.nativeLibraryRuntimeUnsupportedFor(combination, policy);
+    }
+
     /** The qwen35 attention kernels it runs read and write the FP16 cache on Metal too. */
     @Override
     public Optional<String> metalFp16KeyValueUnsupported(Combination c) {
@@ -251,7 +265,8 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
                 PrefillFragments.enabled() && batchSize % 128 == 0
                         ? Qwen4ExpModelLoader.residentQ8FragmentWeights(modelFile, q35, hp)
                         : 0L;
-        return Optional.of(batchPrefillWorkspace(q35, hp, batchSize, policy, residentWeights));
+        return Optional.of(
+                batchPrefillWorkspace(q35, hp, weights, batchSize, policy, residentWeights));
     }
 
     /**
@@ -271,12 +286,13 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
                                 && batchSize % 128 == 0
                         ? hybridQ8FragmentWeights(config, hp)
                         : 0L;
-        return batchPrefillWorkspace(config, hp, batchSize, policy, residentWeights);
+        return batchPrefillWorkspace(config, hp, weights, batchSize, policy, residentWeights);
     }
 
     private static BatchPrefillWorkspace batchPrefillWorkspace(
             Qwen35Configuration config,
             Qwen4ExpHyperparameters hp,
+            DataType weights,
             int batchSize,
             ExecutionPolicy policy,
             long residentWeights) {
@@ -306,6 +322,76 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
                             + scoreRows * blocks;
             long idxInts = (long) batchSize * (hp.indexerTopK() / 2L + 1L) + batchSize + 3L;
             batchBytes += idxFloats * Float.BYTES + idxInts * Integer.BYTES;
+        }
+        Target target = Target.of(policy);
+        boolean blasLtEligible =
+                Qwen35BatchPrefillLayers.tensorCoresEnabled()
+                        && !BatchPrefillGemmPolicy.simdgroup();
+        boolean blasLtFp8 = blasLtEligible && target.fp8BlasLt() && batchSize % 16 == 0;
+        boolean blasLtFp16 =
+                blasLtEligible
+                        && !blasLtFp8
+                        && target.blasLt()
+                        && !TensorCoreSupport.isInt8MmaCapable()
+                        && Qwen35Configuration.dequantGemmWidth(batchSize);
+        if (blasLtFp8 || blasLtFp16) {
+            // BLASLt decodes one projection at a time into shared scratch + 32 MiB library
+            // workspace and allocates no per-layer resident FP16 projection copies.
+            long widestTrunkW =
+                    Math.max(
+                            Math.max(
+                                    (long) config.queryGateDim() * dim,
+                                    (long) config.deltaNetConvDim() * dim),
+                            Math.max(
+                                    (long) config.deltaNetValueDim() * dim,
+                                    (long)
+                                                    Math.max(
+                                                            config.attentionOutputInputDim(),
+                                                            config.deltaNetValueDim())
+                                            * dim));
+            long widestFrameW = hcDim * Math.max(hp.hcCount(), Math.max(hp.hcLowRank(), embDim));
+            long widestTrunkIn =
+                    Math.max(
+                            dim,
+                            Math.max(config.attentionOutputInputDim(), config.deltaNetValueDim()));
+            long widestFrameIn = Math.max(hcDim, embDim);
+            long widestOut =
+                    Math.max(
+                            Math.max(config.queryGateDim(), config.deltaNetConvDim()),
+                            Math.max(Math.max(hcDim, hp.hcCount()), config.deltaNetValueDim()));
+            long blasLtScratch;
+            if (blasLtFp8) {
+                // Trunk runs in FP8 (1 byte/elem); hyper-connection & PLE frame projections stay in
+                // FP16 (2 bytes/elem) to preserve precision across serial residual-stream gates.
+                blasLtScratch =
+                        widestTrunkW
+                                + (long) batchSize * widestTrunkIn
+                                + widestFrameW * Short.BYTES
+                                + (long) batchSize * widestFrameIn * Short.BYTES
+                                + (long) batchSize * Float.BYTES
+                                + (long) batchSize * widestOut * Short.BYTES
+                                + (32L << 20);
+            } else {
+                long widestW = Math.max(widestTrunkW, widestFrameW);
+                long widestIn = Math.max(widestTrunkIn, widestFrameIn);
+                blasLtScratch =
+                        widestW * Short.BYTES
+                                + (long) batchSize * widestIn * Short.BYTES
+                                + (long) batchSize * Float.BYTES
+                                + (long) batchSize * widestOut * Short.BYTES
+                                + (32L << 20);
+            }
+            return new BatchPrefillWorkspace(
+                    0L, batchBytes + blasLtScratch, batchBytes + blasLtScratch);
+        }
+        long q8CublasFallback =
+                Qwen35PlanProvider.q8CublasFallbackScratchBytes(
+                        config, weights, batchSize, policy, false);
+        if (q8CublasFallback > 0L) {
+            // Q8_0 hipBLAS/cuBLAS fallback allocates wrapDequantScratchF32 and bypasses resident
+            // FP16 fragment copies for Q8_0 trunk projections.
+            return new BatchPrefillWorkspace(
+                    0L, batchBytes + q8CublasFallback, batchBytes + q8CublasFallback);
         }
         if (residentWeights > 0L) {
             long residentBytes = FP16Projections.residentBytes(residentWeights);

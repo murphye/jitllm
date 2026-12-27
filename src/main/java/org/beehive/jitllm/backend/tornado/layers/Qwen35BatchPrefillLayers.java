@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.stream.IntStream;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
+import org.beehive.jitllm.backend.tornado.kernels.Fp8QuantKernels;
 import org.beehive.jitllm.backend.tornado.kernels.FragmentAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Int8GemmKernels;
@@ -47,12 +48,14 @@ import org.beehive.jitllm.backend.tornado.ops.Step;
 import org.beehive.jitllm.backend.tornado.ops.Target;
 import org.beehive.jitllm.backend.tornado.ops.WorkPlan;
 import org.beehive.jitllm.backend.tornado.ops.jit.JitLayerProjections;
+import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.BlasLtLayerProjections;
 import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.CublasLayerProjections;
 import org.beehive.jitllm.backend.tornado.plan.FusedOperandSupport;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
 import org.beehive.jitllm.backend.tornado.scheduling.BatchPrefillGemmPolicy;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.backend.tornado.tensor.WeightAmaxScanner;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.inference.state.Qwen35State;
 import org.beehive.jitllm.inference.weights.tornado.Qwen35TornadoWeights;
@@ -71,6 +74,7 @@ import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.cublas.CuBlasLt;
 
 // @formatter:off
 /**
@@ -95,7 +99,28 @@ public class Qwen35BatchPrefillLayers
 
     @Override
     public String describeNativeLibraries() {
-        return plan.libraries();
+        String libs = plan.libraries();
+        List<String> extra = new ArrayList<>();
+        if (!"none".equals(libs)) {
+            extra.add(libs);
+        }
+        if (blasLtFp8Gemms > 0 && !libs.contains(BlasLtLayerProjections.LIBRARY_FP8)) {
+            extra.add(BlasLtLayerProjections.LIBRARY_FP8);
+        }
+        if (blasLtFp16Gemms > 0 && !libs.contains(BlasLtLayerProjections.LIBRARY_FP16)) {
+            extra.add(BlasLtLayerProjections.LIBRARY_FP16);
+        }
+        String joined = extra.isEmpty() ? "none" : String.join(", ", extra);
+        return displayNativeLibraries(
+                joined, BackendId.HIP.equals(TornadoDevices.current().id().backend()));
+    }
+
+    /** Translates internal CUDA library labels to HIP library names on AMD HIP devices. */
+    public static String displayNativeLibraries(String libs, boolean hip) {
+        if (!hip || libs == null || "none".equals(libs)) {
+            return libs;
+        }
+        return libs.replace("cuBLASLt", "hipBLASLt").replace("cuBLAS", "hipBLAS");
     }
 
     @Override
@@ -104,7 +129,9 @@ public class Qwen35BatchPrefillLayers
                 && dequantTasks.isEmpty()
                 && mmaTasks.isEmpty()
                 && q8DequantTasks.isEmpty()
-                && f16Gemms == 0) {
+                && f16Gemms == 0
+                && blasLtFp16Gemms == 0
+                && blasLtFp8Gemms == 0) {
             return "JIT kernels (no tensor-core MMA at width " + batchSize + ")";
         }
         return "tensor-core projections: "
@@ -115,7 +142,9 @@ public class Qwen35BatchPrefillLayers
                 + mmaTasks.size()
                 + " direct FP16"
                 + (q8DequantTasks.isEmpty() ? "" : " / " + q8DequantTasks.size() + " cuBLAS TF32")
-                + (f16Gemms == 0 ? "" : " / " + f16Gemms + " F16 in place");
+                + (f16Gemms == 0 ? "" : " / " + f16Gemms + " F16 in place")
+                + (blasLtFp16Gemms == 0 ? "" : " / " + blasLtFp16Gemms + " BLASLt FP16")
+                + (blasLtFp8Gemms == 0 ? "" : " / " + blasLtFp8Gemms + " BLASLt FP8");
     }
 
     // @formatter:off
@@ -881,11 +910,18 @@ public class Qwen35BatchPrefillLayers
         for (Qwen35PrefillRegions.Projection p : projections) {
             for (int layer = firstLayer; layer < endLayer; layer++) {
                 TornadoTensor tensor = p.tensor(layer);
-                if (tensor != null
-                        && (kQuantPair(tensor, null, p.outputs(), p.inputs())
-                                || kFragmentEligibleShape(tensor, p.outputs(), p.inputs())
-                                || (tensor.dataType() == DataType.Q8_0
-                                        && q8FragmentShape(p.outputs(), p.inputs())))) {
+                if (tensor == null) {
+                    continue;
+                }
+                Region region = projectionRegions.get(family.batchLayer(layer) + "." + p.task());
+                if (blasLtModeFor(layer, p.task()) != null
+                        || (region != null && plan.runs(region, "cuBLAS"))) {
+                    continue;
+                }
+                if (kQuantPair(tensor, null, p.outputs(), p.inputs())
+                        || kFragmentEligibleShape(tensor, p.outputs(), p.inputs())
+                        || (tensor.dataType() == DataType.Q8_0
+                                && q8FragmentShape(p.outputs(), p.inputs()))) {
                     halves = Math.max(halves, (long) p.outputs() * p.inputs());
                 }
             }
@@ -897,6 +933,9 @@ public class Qwen35BatchPrefillLayers
             }
             state.workspace.wrapDequantScratchFP16 =
                     TornadoWorkspaces.halfFloats(Math.toIntExact(halves));
+            if (this.blasLtWeightScratch16 != null) {
+                this.blasLtWeightScratch16 = state.workspace.wrapDequantScratchFP16;
+            }
         }
     }
 
@@ -971,6 +1010,21 @@ public class Qwen35BatchPrefillLayers
         this.batchSize = batchSize;
         this.firstLayer = firstLayer;
         this.endLayer = endLayer;
+        this.feedForward = feedForward;
+        this.target = Target.of(state.executionPolicy());
+        this.primaryHasBlasLtFp8 =
+                primary == null
+                        || (primary.blasLtAllowed(true)
+                                && primary.plan
+                                        .libraries()
+                                        .contains(BlasLtLayerProjections.LIBRARY_FP8));
+        this.primaryHasBlasLtFp16 =
+                primary == null
+                        || (primary.blasLtAllowed(false)
+                                && primary.plan
+                                        .libraries()
+                                        .contains(BlasLtLayerProjections.LIBRARY_FP16));
+        this.primaryHasBlasLtFrame16 = primary == null || primary.blasLtActScratch16 != null;
         this.projections = Qwen35PrefillRegions.projections(config, weights);
         List<Region> regions = new ArrayList<>();
         for (int layer = firstLayer; layer < endLayer; layer++) {
@@ -986,10 +1040,15 @@ public class Qwen35BatchPrefillLayers
                 WorkPlan.of(
                         primary != null ? primary.plan : null,
                         regions,
-                        List.of(new CublasLayerProjections(this), new JitLayerProjections(this)),
-                        Target.of(state.executionPolicy()),
+                        List.of(
+                                new BlasLtLayerProjections(this, true),
+                                new BlasLtLayerProjections(this, false),
+                                new CublasLayerProjections(this),
+                                new JitLayerProjections(this)),
+                        this.target,
                         context,
                         state.workspace.prepacking);
+        allocateBlasLtScratch(primary);
         allocateQ8Scratch();
         allocateKQuantScratch();
         if (feedForward != null
@@ -1000,13 +1059,207 @@ public class Qwen35BatchPrefillLayers
                             + " multiple of 128; this width is "
                             + batchSize);
         }
-        this.feedForward = feedForward;
         this.graphs =
                 IntStream.range(firstLayer, endLayer)
                         .mapToObj(this::buildLayer)
                         .map(TaskGraph::snapshot)
                         .toList();
         this.lastLayerTaskGraphID = family.batchLayer(endLayer - 1);
+    }
+
+    private final Target target;
+    private final boolean primaryHasBlasLtFp8;
+    private final boolean primaryHasBlasLtFp16;
+    private final boolean primaryHasBlasLtFrame16;
+
+    /** Shared scratch buffers for {@code cuBLASLt} / {@code hipBLASLt} FP16 and FP8 projections. */
+    private ByteArray blasLtWeightScratch8;
+
+    private HalfFloatArray blasLtWeightScratch16;
+    private ByteArray blasLtActScratch8;
+    private HalfFloatArray blasLtActScratch16;
+    private FloatArray blasLtRowScale;
+    private HalfFloatArray blasLtOut16;
+
+    private final java.util.Set<String> blasLtTasks = new java.util.LinkedHashSet<>();
+    private final java.util.Map<String, WorkerGrid> blasLtAuxGrids =
+            new java.util.LinkedHashMap<>();
+    private int blasLtFp16Gemms;
+    private int blasLtFp8Gemms;
+
+    /** Whether {@code blasLtActScratch*} currently holds row-scaled {@code wrapNormedBatch}. */
+    private boolean blasLtNormedCached;
+
+    private boolean blasLtNormedCachedFp8;
+    private int blasLtNormedCachedCols;
+
+    private static final int CUBLAS_OP_N = 0;
+    private static final int CUBLAS_OP_T = 1;
+
+    private void allocateBlasLtScratch(Qwen35BatchPrefillLayers primary) {
+        long widestW8 = 0L;
+        long widestW16 = 0L;
+        int widestIn8 = 0;
+        int widestIn16 = 0;
+        int widestOut = 0;
+
+        for (Qwen35PrefillRegions.Projection p : projections) {
+            for (int layer = firstLayer; layer < endLayer; layer++) {
+                TornadoTensor tensor = p.tensor(layer);
+                if (tensor == null) {
+                    continue;
+                }
+                LayerProjections.Mode mode = blasLtModeFor(layer, p.task());
+                if (mode == LayerProjections.Mode.BLAS_LT_FP8) {
+                    widestW8 = Math.max(widestW8, (long) p.outputs() * p.inputs());
+                    widestIn8 = Math.max(widestIn8, p.inputs());
+                    widestOut = Math.max(widestOut, p.outputs());
+                } else if (mode == LayerProjections.Mode.BLAS_LT_FP16) {
+                    if (tensor.dataType() != DataType.F16) {
+                        widestW16 = Math.max(widestW16, (long) p.outputs() * p.inputs());
+                    }
+                    widestIn16 = Math.max(widestIn16, p.inputs());
+                    widestOut = Math.max(widestOut, p.outputs());
+                }
+            }
+        }
+        // Also size for frame hyper-connection / PLE projections routed through BatchProjector.
+        // Frame projections gate the multi-stream residual across every half-layer and are small
+        // compared to trunk projections, so keep them in FP16 BLASLt even when trunk FP8 is on.
+        if (frame() != null && frameBlasLtAllowed()) {
+            Qwen35LayerFrame.BatchProjectionBounds bounds =
+                    frame().batchProjectionBounds(firstLayer, endLayer);
+            if (bounds.widestWeights() > 0L) {
+                if (bounds.hasQuantizedWeights()) {
+                    widestW16 = Math.max(widestW16, bounds.widestWeights());
+                }
+                widestIn16 = Math.max(widestIn16, bounds.widestInputs());
+                widestOut = Math.max(widestOut, bounds.widestOutputs());
+            }
+        }
+
+        if (widestOut == 0) {
+            return;
+        }
+        if (family.isNarrow()) {
+            if (primary == null
+                    || (widestW8 > 0
+                            && (primary.blasLtWeightScratch8 == null
+                                    || primary.blasLtWeightScratch8.getSize() < widestW8))
+                    || (widestW16 > 0
+                            && (primary.blasLtWeightScratch16 == null
+                                    || primary.blasLtWeightScratch16.getSize() < widestW16))
+                    || (widestIn8 > 0
+                            && (primary.blasLtActScratch8 == null
+                                    || primary.blasLtActScratch8.getSize()
+                                            < (long) batchSize * widestIn8))
+                    || (widestIn16 > 0
+                            && (primary.blasLtActScratch16 == null
+                                    || primary.blasLtActScratch16.getSize()
+                                            < (long) batchSize * widestIn16))
+                    || primary.blasLtRowScale == null
+                    || primary.blasLtRowScale.getSize() < batchSize
+                    || primary.blasLtOut16 == null
+                    || primary.blasLtOut16.getSize() < (long) batchSize * widestOut) {
+                throw PrefillFamily.decline(
+                        "narrow BLASLt projections need larger scratch than the primary at "
+                                + batchSize
+                                + " rows");
+            }
+            this.blasLtWeightScratch8 = primary.blasLtWeightScratch8;
+            this.blasLtWeightScratch16 = primary.blasLtWeightScratch16;
+            this.blasLtActScratch8 = primary.blasLtActScratch8;
+            this.blasLtActScratch16 = primary.blasLtActScratch16;
+            this.blasLtRowScale = primary.blasLtRowScale;
+            this.blasLtOut16 = primary.blasLtOut16;
+            return;
+        }
+        if (widestW8 > 0) {
+            this.blasLtWeightScratch8 = TornadoWorkspaces.bytes(Math.toIntExact(widestW8));
+        }
+        if (widestW16 > 0) {
+            // Reuse wrapDequantScratchFP16 so FP16 BLASLt and sequential non-BLASLt paths never
+            // retain two full-sized FP16 weight-decode buffers at once.
+            HalfFloatArray shared = state.workspace.wrapDequantScratchFP16;
+            if (shared == null || shared.getSize() < widestW16) {
+                shared = TornadoWorkspaces.halfFloats(Math.toIntExact(widestW16));
+                state.workspace.wrapDequantScratchFP16 = shared;
+            }
+            this.blasLtWeightScratch16 = shared;
+        }
+        if (widestIn8 > 0) {
+            this.blasLtActScratch8 =
+                    TornadoWorkspaces.bytes(Math.toIntExact((long) batchSize * widestIn8));
+        }
+        if (widestIn16 > 0) {
+            this.blasLtActScratch16 =
+                    TornadoWorkspaces.halfFloats(Math.toIntExact((long) batchSize * widestIn16));
+        }
+        this.blasLtRowScale = TornadoWorkspaces.floats(batchSize);
+        this.blasLtOut16 =
+                TornadoWorkspaces.halfFloats(Math.toIntExact((long) batchSize * widestOut));
+    }
+
+    /** Whether device, policy, and chunk width allow BLASLt FP8 ({@code fp8}) or FP16. */
+    private boolean blasLtWidthAllowed(boolean fp8) {
+        if (!TENSOR_CORES || BatchPrefillGemmPolicy.simdgroup() || batchSize % 16 != 0) {
+            return false;
+        }
+        if (fp8) {
+            return target.fp8BlasLt();
+        }
+        // On devices with native INT8 tensor cores (NVIDIA Ampere+), keep the direct INT8 MMQ
+        // path by default; on HIP RDNA4 (!isInt8MmaCapable) use hipBLASLt FP16 at standard chunk
+        // widths (multiple of 128) so sub-128 topology tests retain their JIT/MMA shape.
+        return target.blasLt()
+                && !TensorCoreSupport.isInt8MmaCapable()
+                && Qwen35Configuration.dequantGemmWidth(batchSize);
+    }
+
+    /** Whether trunk projections may narrow/select BLASLt FP8 ({@code fp8}) or FP16. */
+    private boolean blasLtAllowed(boolean fp8) {
+        return (fp8 ? primaryHasBlasLtFp8 : primaryHasBlasLtFp16) && blasLtWidthAllowed(fp8);
+    }
+
+    /** Whether frame (hyper-connection / PLE) projections run on FP16 BLASLt here. */
+    private boolean frameBlasLtAllowed() {
+        return primaryHasBlasLtFrame16 && (blasLtWidthAllowed(false) || blasLtWidthAllowed(true));
+    }
+
+    private boolean blasLtEligibleType(DataType type, int inputs, int outputs) {
+        if (outputs % 16 != 0 || inputs % 16 != 0) {
+            return false;
+        }
+        return switch (type) {
+            case Q4_0, Q4_1, Q8_0 -> inputs % 32 == 0;
+            case Q4_K, Q5_K, Q6_K, IQ4_XS -> inputs % 256 == 0;
+            case F16 -> true;
+            default -> false;
+        };
+    }
+
+    private LayerProjections.Mode blasLtModeFor(int layer, String task) {
+        Region region = projectionRegions.get(family.batchLayer(layer) + "." + task);
+        if (region == null) {
+            return null;
+        }
+        if (plan.runs(region, BlasLtLayerProjections.LIBRARY_FP8)) {
+            return LayerProjections.Mode.BLAS_LT_FP8;
+        }
+        if (plan.runs(region, BlasLtLayerProjections.LIBRARY_FP16)) {
+            return LayerProjections.Mode.BLAS_LT_FP16;
+        }
+        return null;
+    }
+
+    private LayerProjections.Mode frameBlasLtMode(TornadoTensor w, int inputs, int outputs) {
+        if (state.workspace.prepacking.prepackedQ8(w) || !frameBlasLtAllowed()) {
+            return null;
+        }
+        if (blasLtEligibleType(w.dataType(), inputs, outputs)) {
+            return LayerProjections.Mode.BLAS_LT_FP16;
+        }
+        return null;
     }
 
     // @formatter:off
@@ -1309,7 +1562,34 @@ public class Qwen35BatchPrefillLayers
     }
 
     @Override
+    public boolean blasLtForm(Step step, boolean fp8) {
+        if (!blasLtAllowed(fp8)) {
+            return false;
+        }
+        MatMul m = step.first(MatMul.class);
+        if (!blasLtEligibleType(m.dataType(), m.columns(), m.rows())) {
+            return false;
+        }
+        for (Qwen35PrefillRegions.Projection p : projections) {
+            if (p.name().equals(m.weight().name())) {
+                TornadoTensor w = p.tensor(step.layer());
+                return w != null && !state.workspace.prepacking.prepackedQ8(w);
+            }
+        }
+        return false;
+    }
+
+    @Override
     public void project(TaskGraph graph, Step step, Operands operands, boolean cublas) {
+        project(
+                graph,
+                step,
+                operands,
+                cublas ? LayerProjections.Mode.CUBLAS : LayerProjections.Mode.JIT);
+    }
+
+    @Override
+    public void project(TaskGraph graph, Step step, Operands operands, LayerProjections.Mode mode) {
         MatMul m = step.first(MatMul.class);
         projection(
                 graph,
@@ -1322,7 +1602,7 @@ public class Qwen35BatchPrefillLayers
                 m.columns(),
                 m.rows(),
                 step.fusion() == LayerProjections.PROJECTION_ADD,
-                cublas);
+                mode);
     }
 
     /** The task of the projection that {@code m} is. */
@@ -1336,8 +1616,8 @@ public class Qwen35BatchPrefillLayers
     }
 
     /**
-     * {@code out[b] = w · x[b]}, or {@code +=}, by the representation {@code w} is in: on cuBLAS
-     * when the plan picked it, which it does only for a representation with a cuBLAS form.
+     * {@code out[b] = w · x[b]}, or {@code +=}, by the representation {@code w} is in: on BLASLt or
+     * cuBLAS when the plan picked it, otherwise on the JIT kernels.
      */
     private void projection(
             TaskGraph graph,
@@ -1350,8 +1630,24 @@ public class Qwen35BatchPrefillLayers
             int n,
             int d,
             boolean residual,
-            boolean cublas) {
+            LayerProjections.Mode mode) {
         requireWholeBlocks(layer, task, role, w.dataType(), n);
+        if (mode == LayerProjections.Mode.BLAS_LT_FP8
+                || mode == LayerProjections.Mode.BLAS_LT_FP16) {
+            blasLtProjection(
+                    graph,
+                    layer,
+                    task,
+                    w,
+                    xBatch,
+                    outBatch,
+                    n,
+                    d,
+                    residual,
+                    mode == LayerProjections.Mode.BLAS_LT_FP8);
+            return;
+        }
+        boolean cublas = mode == LayerProjections.Mode.CUBLAS;
         if (w.dataType() == DataType.Q8_0) {
             q8Projection(graph, layer, task, w, xBatch, outBatch, n, d, residual, cublas);
             return;
@@ -2001,7 +2297,7 @@ public class Qwen35BatchPrefillLayers
             }
             return;
         }
-        if (q8FragmentEligible(xBatch, d, n)) {
+        if (!cublas && q8FragmentEligible(xBatch, d, n)) {
             q8FragmentProjection(graph, layer, task, w, xBatch, outBatch, n, d, residual);
             return;
         }
@@ -2105,7 +2401,10 @@ public class Qwen35BatchPrefillLayers
             FloatArray xBatch,
             boolean hbFP16) {
         DataType type = gate.dataType();
-        if (type != up.dataType() || (type != DataType.Q8_0 && type != DataType.Q4_0)) {
+        if (type != up.dataType()
+                || (type != DataType.Q8_0 && type != DataType.Q4_0)
+                || blasLtModeFor(layer, "ffn_gate_proj") != null
+                || blasLtModeFor(layer, "ffn_up_proj") != null) {
             splitGateUpBatch(graph, layer, gate, up, xBatch, hbFP16);
             return;
         }
@@ -2324,6 +2623,7 @@ public class Qwen35BatchPrefillLayers
     private TaskGraph buildLayer(int layerIndex) {
         TaskGraph layer = family.taskGraph(GraphNames.batchLayer(layerIndex));
         quantizedInput = null;
+        blasLtNormedCached = false;
 
         String predecessor =
                 layerIndex == firstLayer
@@ -2364,7 +2664,9 @@ public class Qwen35BatchPrefillLayers
                                 inputs,
                                 outputs,
                                 false,
-                                false);
+                                java.util.Objects.requireNonNullElse(
+                                        frameBlasLtMode(w, inputs, outputs),
+                                        LayerProjections.Mode.JIT));
                     });
             frame.appendBlockInput(layer, context, layerIndex, false, name -> name);
             prepareNormed(
@@ -2446,7 +2748,8 @@ public class Qwen35BatchPrefillLayers
         // blocks -- the Q4_1 ones -- fell through to the scalar path, which is what the profile
         // showed still running.
         boolean downOnTensorCores =
-                (down.dataType() == DataType.Q4_0 || down.dataType() == DataType.Q4_1)
+                blasLtModeFor(layerIndex, "ffn_down_proj") == null
+                        && (down.dataType() == DataType.Q4_0 || down.dataType() == DataType.Q4_1)
                         && mmaEligible(config.hiddenDim(), config.dim());
         // With the gate/up projections on the tensor cores and the down projection reading FP16,
         // SwiGLU writes the FP16 buffer itself and the conversion task below is not built.
@@ -2643,6 +2946,7 @@ public class Qwen35BatchPrefillLayers
      * the tensor cores and, when {@code quantize}, its int8 blocks.
      */
     private void prepareNormed(TaskGraph layer, int layerIndex, String apply, boolean quantize) {
+        blasLtNormedCached = false;
         if (TENSOR_CORES && TensorCoreSupport.isTensorCoreCapableBackend()) {
             if (fakeQuantizeForTests) {
                 layer.task(
@@ -2999,7 +3303,9 @@ public class Qwen35BatchPrefillLayers
                 state.workspace.batchStartPosHolder);
 
         TornadoTensor attnOutput = require(weights.woLayered, layerIndex, "attn_output");
-        if (attnOutput.dataType() == DataType.Q4_0 && mmaEligible(attnDim, config.dim())) {
+        if (blasLtModeFor(layerIndex, "attn_output_proj") == null
+                && attnOutput.dataType() == DataType.Q4_0
+                && mmaEligible(attnDim, config.dim())) {
             // The same three-task shape ffn_down and ssm_out use: a tensor-core store overwrites,
             // so the residual is its own pass.
             //
@@ -3094,7 +3400,9 @@ public class Qwen35BatchPrefillLayers
                 false);
         TornadoTensor ssmBeta = require(weights.ssmBeta, layerIndex, "ssm_beta");
         TornadoTensor ssmAlpha = require(weights.ssmAlpha, layerIndex, "ssm_alpha");
-        if (ssmBeta.dataType() == DataType.Q8_0
+        if (blasLtModeFor(layerIndex, "ssm_beta_proj") == null
+                && blasLtModeFor(layerIndex, "ssm_alpha_proj") == null
+                && ssmBeta.dataType() == DataType.Q8_0
                 && ssmAlpha.dataType() == DataType.Q8_0
                 && quantizedInput == state.workspace.wrapNormedBatch) {
             // Both narrow projections in one launch, against the chunk the norm quantized.
@@ -3299,7 +3607,8 @@ public class Qwen35BatchPrefillLayers
                 state.workspace.batchStartPosHolder);
 
         TornadoTensor ssmOut = require(weights.ssmOut, layerIndex, "ssm_out");
-        if (ssmOut.dataType() == DataType.Q5_K
+        if (blasLtModeFor(layerIndex, "ssm_out_proj") == null
+                && ssmOut.dataType() == DataType.Q5_K
                 && mmaEligible(valueDim, config.dim())
                 && !kFragmentEligibleShape(ssmOut, config.dim(), valueDim)) {
             // Same shape as ffn_down: convert the readout, project, then add the residual back,
@@ -3442,6 +3751,10 @@ public class Qwen35BatchPrefillLayers
     // @formatter:on
     private void configureTransfers(TaskGraph layer, int layerIndex, String predecessor) {
         if (layerIndex == firstLayer) {
+            Object[] blasLtBufs = blasLtBuffers();
+            if (blasLtBufs.length > 0) {
+                layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, blasLtBufs);
+            }
             if (state.workspace.wrapDequantScratchF32 != null) {
                 layer.transferToDevice(
                         DataTransferMode.FIRST_EXECUTION, state.workspace.wrapDequantScratchF32);
@@ -3612,7 +3925,414 @@ public class Qwen35BatchPrefillLayers
             if (state.workspace.wrapQ8SplitPartial != null) {
                 layer.consumeFromDevice(predecessor, state.workspace.wrapQ8SplitPartial);
             }
+            Object[] blasLtBufs = blasLtBuffers();
+            if (blasLtBufs.length > 0) {
+                layer.consumeFromDevice(predecessor, blasLtBufs);
+            }
         }
+    }
+
+    private Object[] blasLtBuffers() {
+        List<Object> bufs = new ArrayList<>(6);
+        if (blasLtWeightScratch8 != null) {
+            bufs.add(blasLtWeightScratch8);
+        }
+        if (blasLtWeightScratch16 != null
+                && blasLtWeightScratch16 != state.workspace.wrapDequantScratchFP16) {
+            bufs.add(blasLtWeightScratch16);
+        }
+        if (blasLtActScratch8 != null) {
+            bufs.add(blasLtActScratch8);
+        }
+        if (blasLtActScratch16 != null) {
+            bufs.add(blasLtActScratch16);
+        }
+        if (blasLtRowScale != null) {
+            bufs.add(blasLtRowScale);
+        }
+        if (blasLtOut16 != null) {
+            bufs.add(blasLtOut16);
+        }
+        return bufs.toArray();
+    }
+
+    /**
+     * {@code out (+)= x · w^T} via {@code cuBLASLt} / {@code hipBLASLt} in OCP FP8 E4M3FN ({@code
+     * fp8 == true}) or FP16 ({@code fp8 == false}), with dynamic per-row activation scaling,
+     * overflow-proof GEMM {@code alpha}, and fused FP16->FP32 widening (+ optional residual add).
+     */
+    private void blasLtProjection(
+            TaskGraph graph,
+            int layer,
+            String task,
+            TornadoTensor w,
+            FloatArray xBatch,
+            FloatArray outBatch,
+            int inputs,
+            int outputs,
+            boolean residual,
+            boolean fp8) {
+        String graphName = family.batchLayer(layer);
+        String qualified = graphName + "." + task;
+        blasLtTasks.add(qualified);
+
+        // 1. Dynamically row-scale FP32 activations (reusing cached wrapNormedBatch across Q/K/V,
+        // ssm_qkv/gate/alpha/beta, or ffn_gate/up within the same norm section).
+        boolean reuseNormed =
+                xBatch == state.workspace.wrapNormedBatch
+                        && blasLtNormedCached
+                        && blasLtNormedCachedFp8 == fp8
+                        && blasLtNormedCachedCols == inputs;
+        if (!reuseNormed) {
+            String actTask = task + (fp8 ? "_actFp8" : "_actFp16");
+            if (fp8) {
+                graph.task(
+                        actTask,
+                        Fp8QuantKernels::quantizeFP32ToFP8Scaled,
+                        context,
+                        xBatch,
+                        blasLtActScratch8,
+                        blasLtRowScale,
+                        batchSize,
+                        inputs);
+            } else {
+                graph.task(
+                        actTask,
+                        Fp8QuantKernels::quantizeFP32ToFP16Scaled,
+                        context,
+                        xBatch,
+                        blasLtActScratch16,
+                        blasLtRowScale,
+                        batchSize,
+                        inputs);
+            }
+            blasLtAuxGrids.put(
+                    graphName + "." + actTask,
+                    WorkerGridFactory.genericWorker(
+                            batchSize * Fp8QuantKernels.LOCAL, Fp8QuantKernels.LOCAL));
+            if (xBatch == state.workspace.wrapNormedBatch) {
+                blasLtNormedCached = true;
+                blasLtNormedCachedFp8 = fp8;
+                blasLtNormedCachedCols = inputs;
+            } else {
+                blasLtNormedCached = false;
+            }
+        }
+
+        // 2. Compute weight amax upper bound from the host GGUF layout (WeightPrepacker rearranges
+        // device buffers only and never mutates host bytes) and decode into shared BLASLt scratch
+        // (or read F16 weights directly in place in FP16 mode).
+        boolean prepackedQ4 = state.workspace.prepacking.prepackedQ4(w);
+        float amaxW = Math.max(1e-6f, WeightAmaxScanner.amax(w, false));
+        int elements = outputs * inputs;
+        float alpha = WeightAmaxScanner.safeGemmAlpha(amaxW, inputs, fp8);
+        float kBound = Math.max(1.0f, inputs / WeightAmaxScanner.FP16_SAFE_DOT_BOUND);
+
+        if (fp8) {
+            blasLtFp8Gemms++;
+            float invWeightScale = Fp8QuantKernels.FP8_E4M3_MAX / amaxW;
+            decodeWeightForBlasLtFp8(
+                    graph,
+                    graphName,
+                    task + "_dequant",
+                    w,
+                    prepackedQ4,
+                    elements,
+                    inputs,
+                    invWeightScale);
+            graph.libraryTask(
+                    task,
+                    CuBlasLt::ltMatmulFP8,
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    outputs,
+                    batchSize,
+                    inputs,
+                    alpha,
+                    blasLtWeightScratch8,
+                    inputs,
+                    blasLtActScratch8,
+                    inputs,
+                    0.0f,
+                    blasLtOut16,
+                    outputs);
+        } else {
+            blasLtFp16Gemms++;
+            HalfFloatArray weight16;
+            if (w.dataType() == DataType.F16) {
+                weight16 = w.asHalfFloatArray();
+            } else {
+                decodeWeightForBlasLtFp16(
+                        graph, graphName, task + "_dequant", w, prepackedQ4, elements, inputs);
+                weight16 = blasLtWeightScratch16;
+            }
+            graph.libraryTask(
+                    task,
+                    CuBlasLt::ltMatmulFP16,
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    outputs,
+                    batchSize,
+                    inputs,
+                    alpha,
+                    weight16,
+                    inputs,
+                    blasLtActScratch16,
+                    inputs,
+                    0.0f,
+                    blasLtOut16,
+                    outputs);
+        }
+
+        // 3. Widen overflow-bounded FP16 output to FP32, restoring row & weight scales and fusing
+        // residual add when requested.
+        float matrixScale = fp8 ? amaxW * Fp8QuantKernels.FP8_E4M3_MAX * kBound : amaxW * kBound;
+        String widenTask = task + "_widen";
+        if (residual) {
+            graph.task(
+                    widenTask,
+                    Fp8QuantKernels::widenScaledFP16ToFP32Residual,
+                    context,
+                    blasLtOut16,
+                    blasLtRowScale,
+                    outBatch,
+                    batchSize,
+                    outputs,
+                    matrixScale);
+        } else {
+            graph.task(
+                    widenTask,
+                    Fp8QuantKernels::widenScaledFP16ToFP32,
+                    context,
+                    blasLtOut16,
+                    blasLtRowScale,
+                    outBatch,
+                    batchSize,
+                    outputs,
+                    matrixScale);
+        }
+        blasLtAuxGrids.put(graphName + "." + widenTask, blasLtElementwise(batchSize * outputs));
+    }
+
+    private void decodeWeightForBlasLtFp8(
+            TaskGraph graph,
+            String graphName,
+            String task,
+            TornadoTensor w,
+            boolean prepackedQ4,
+            int n,
+            int cols,
+            float invWeightScale) {
+        if (prepackedQ4) {
+            blasLtAuxGrids.put(graphName + "." + task, blasLtElementwise(n));
+            graph.task(
+                    task,
+                    Fp8QuantKernels::dequantizeQ4_0PackedToFP8,
+                    context,
+                    w.asByteArray(),
+                    blasLtWeightScratch8,
+                    0,
+                    n,
+                    cols,
+                    invWeightScale);
+            return;
+        }
+        int lanes =
+                switch (w.dataType()) {
+                    case Q4_K -> n / 8;
+                    case Q8_0 -> n / 4;
+                    case IQ4_XS -> n / 2;
+                    default -> n;
+                };
+        blasLtAuxGrids.put(graphName + "." + task, blasLtElementwise(lanes));
+        switch (w.dataType()) {
+            case Q4_0 ->
+                    graph.task(
+                            task,
+                            Fp8QuantKernels::dequantizeQ4_0ToFP8,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch8,
+                            0,
+                            n,
+                            invWeightScale);
+            case Q4_1 ->
+                    graph.task(
+                            task,
+                            Fp8QuantKernels::dequantizeQ4_1ToFP8,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch8,
+                            0,
+                            n,
+                            invWeightScale);
+            case Q4_K ->
+                    graph.task(
+                            task,
+                            Fp8QuantKernels::dequantizeQ4_KToFP8Packed,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch8,
+                            0,
+                            n,
+                            invWeightScale);
+            case Q5_K ->
+                    graph.task(
+                            task,
+                            Fp8QuantKernels::dequantizeQ5_KToFP8,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch8,
+                            0,
+                            n,
+                            invWeightScale);
+            case Q6_K ->
+                    graph.task(
+                            task,
+                            Fp8QuantKernels::dequantizeQ6_KToFP8,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch8,
+                            0,
+                            n,
+                            invWeightScale);
+            case Q8_0 ->
+                    graph.task(
+                            task,
+                            Fp8QuantKernels::dequantizeQ8_0ToFP8Packed,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch8,
+                            0,
+                            n,
+                            invWeightScale);
+            case IQ4_XS ->
+                    graph.task(
+                            task,
+                            Fp8QuantKernels::dequantizeIQ4_XSToFP8,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch8,
+                            0,
+                            n,
+                            invWeightScale);
+            case F16 ->
+                    graph.task(
+                            task,
+                            Fp8QuantKernels::quantizeFP16WeightsToFP8,
+                            context,
+                            w.asHalfFloatArray(),
+                            blasLtWeightScratch8,
+                            0,
+                            n,
+                            invWeightScale);
+            default ->
+                    throw new UnsupportedOperationException(
+                            "no BLASLt FP8 decoder for " + w.dataType() + " (" + task + ")");
+        }
+    }
+
+    private void decodeWeightForBlasLtFp16(
+            TaskGraph graph,
+            String graphName,
+            String task,
+            TornadoTensor w,
+            boolean prepackedQ4,
+            int n,
+            int cols) {
+        if (prepackedQ4) {
+            blasLtAuxGrids.put(graphName + "." + task, blasLtElementwise(n));
+            graph.task(
+                    task,
+                    TransformerComputeKernelsQ4_0::dequantizeQ4_0PackedToFP16,
+                    context,
+                    w.asByteArray(),
+                    blasLtWeightScratch16,
+                    0,
+                    n,
+                    cols);
+            return;
+        }
+        int lanes =
+                switch (w.dataType()) {
+                    case Q4_K -> n / 8;
+                    case Q6_K -> n / 4;
+                    case IQ4_XS -> n / 2;
+                    default -> n;
+                };
+        blasLtAuxGrids.put(graphName + "." + task, blasLtElementwise(lanes));
+        switch (w.dataType()) {
+            case Q4_0 ->
+                    graph.task(
+                            task,
+                            TransformerComputeKernelsQ4_0::dequantizeQ4_0ToFP16,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch16,
+                            0,
+                            n);
+            case Q4_1 ->
+                    graph.task(
+                            task,
+                            TransformerComputeKernelsQ4_0::dequantizeQ4_1ToFP16,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch16,
+                            0,
+                            n);
+            case Q4_K ->
+                    graph.task(
+                            task,
+                            TransformerComputeKernelsQ4_K::dequantizeQ4_KToFP16,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch16,
+                            0,
+                            n);
+            case Q5_K ->
+                    graph.task(
+                            task,
+                            TransformerComputeKernelsQ5_K::dequantizeQ5_KToFP16,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch16,
+                            0,
+                            n);
+            case Q6_K ->
+                    graph.task(
+                            task,
+                            TransformerComputeKernelsQ6_K::dequantizeQ6_KToFP16,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch16,
+                            0,
+                            n);
+            case Q8_0 ->
+                    graph.task(
+                            task,
+                            TransformerBatchPrefillKernels::dequantizeQ8_0ToFP16,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch16,
+                            0,
+                            n);
+            case IQ4_XS ->
+                    graph.task(
+                            task,
+                            TransformerComputeKernelsIQ4_XS::dequantizeIQ4_XSToFP16,
+                            context,
+                            w.asByteArray(),
+                            blasLtWeightScratch16,
+                            0,
+                            n);
+            default ->
+                    throw new UnsupportedOperationException(
+                            "no BLASLt FP16 decoder for " + w.dataType() + " (" + task + ")");
+        }
+    }
+
+    private static WorkerGrid blasLtElementwise(int n) {
+        return WorkerGridFactory.genericWorker(((n + 255) / 256) * 256, 256);
     }
 
     /** First full-attention layer in this stage's range, or -1 if this stage is all recurrent. */
@@ -3951,7 +4671,9 @@ public class Qwen35BatchPrefillLayers
             // output on an attention layer, the ssm projections on a recurrent one. The
             // feed-forward's, below, depend on how gate and up were fused.
             for (Qwen35PrefillRegions.Projection p : projections) {
-                if (p.tensor(layer) != null && !p.task().startsWith("ffn_")) {
+                if (p.tensor(layer) != null
+                        && !p.task().startsWith("ffn_")
+                        && !blasLtTasks.contains(prefix + p.task())) {
                     scheduler.addWorkerGrid(
                             prefix + p.task(), matVecWorker(prefix + p.task(), p.outputs()));
                 }
@@ -3974,12 +4696,16 @@ public class Qwen35BatchPrefillLayers
                     || simdgroupTasks.containsKey(prefix + "ffn_gate_proj")
                     || sharedTasks.containsKey(prefix + "ffn_gate_proj")
                     || splitGateUpLayers.contains(prefix)) {
-                scheduler.addWorkerGrid(
-                        prefix + "ffn_gate_proj",
-                        matVecWorker(prefix + "ffn_gate_proj", config.hiddenDim()));
-                scheduler.addWorkerGrid(
-                        prefix + "ffn_up_proj",
-                        matVecWorker(prefix + "ffn_up_proj", config.hiddenDim()));
+                if (!blasLtTasks.contains(prefix + "ffn_gate_proj")) {
+                    scheduler.addWorkerGrid(
+                            prefix + "ffn_gate_proj",
+                            matVecWorker(prefix + "ffn_gate_proj", config.hiddenDim()));
+                }
+                if (!blasLtTasks.contains(prefix + "ffn_up_proj")) {
+                    scheduler.addWorkerGrid(
+                            prefix + "ffn_up_proj",
+                            matVecWorker(prefix + "ffn_up_proj", config.hiddenDim()));
+                }
                 if (!fusedSwigluLayers.contains(prefix)) {
                     scheduler.addWorkerGrid(prefix + "ffn_swiglu", swiglu);
                 }
@@ -3997,8 +4723,11 @@ public class Qwen35BatchPrefillLayers
                         prefix + "ffn_gate_up",
                         matVecWorker(prefix + "ffn_gate_up", config.hiddenDim()));
             }
-            scheduler.addWorkerGrid(
-                    prefix + "ffn_down_proj", matVecWorker(prefix + "ffn_down_proj", config.dim()));
+            if (!blasLtTasks.contains(prefix + "ffn_down_proj")) {
+                scheduler.addWorkerGrid(
+                        prefix + "ffn_down_proj",
+                        matVecWorker(prefix + "ffn_down_proj", config.dim()));
+            }
             if (onTensorCores(prefix + "ffn_down_proj")) {
                 // Built only when SwiGLU did not write the FP16 buffer itself, i.e. when the
                 // gate/up projections are not on the tensor cores.
@@ -4107,8 +4836,12 @@ public class Qwen35BatchPrefillLayers
             scheduler.addWorkerGrid(task, residualAdd);
         }
         for (var entry : frameProjections.entrySet()) {
-            scheduler.addWorkerGrid(entry.getKey(), matVecWorker(entry.getKey(), entry.getValue()));
+            if (!blasLtTasks.contains(entry.getKey())) {
+                scheduler.addWorkerGrid(
+                        entry.getKey(), matVecWorker(entry.getKey(), entry.getValue()));
+            }
         }
+        blasLtAuxGrids.forEach(scheduler::addWorkerGrid);
         for (String task : residentMarks) {
             scheduler.addWorkerGrid(task, WorkerGridFactory.genericWorker(1, 1));
         }
@@ -4122,7 +4855,12 @@ public class Qwen35BatchPrefillLayers
         long int8 = q8DirectGemms.size();
         long fp16Pairs = dequantTasks.size();
         long direct = mmaTasks.size();
-        if (int8 == 0 && fp16Pairs == 0 && direct == 0 && f16Gemms == 0) {
+        if (int8 == 0
+                && fp16Pairs == 0
+                && direct == 0
+                && f16Gemms == 0
+                && blasLtFp16Gemms == 0
+                && blasLtFp8Gemms == 0) {
             return "scalar kernels (no tensor-core path at width " + batchSize + ")";
         }
         return "width "
@@ -4135,7 +4873,10 @@ public class Qwen35BatchPrefillLayers
                 + direct
                 + " on the direct FP16 MMA kernels, "
                 + f16Gemms
-                + " F16 projections in place; tensor cores "
+                + " F16 projections in place"
+                + (blasLtFp16Gemms == 0 ? "" : ", " + blasLtFp16Gemms + " on BLASLt FP16")
+                + (blasLtFp8Gemms == 0 ? "" : ", " + blasLtFp8Gemms + " on BLASLt FP8")
+                + "; tensor cores "
                 + (TENSOR_CORES && TensorCoreSupport.isTensorCoreCapableBackend()
                         ? "enabled"
                         : "disabled")

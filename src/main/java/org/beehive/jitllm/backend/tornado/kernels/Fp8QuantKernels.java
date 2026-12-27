@@ -19,6 +19,7 @@ package org.beehive.jitllm.backend.tornado.kernels;
 
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.math.TornadoMath;
+import uk.ac.manchester.tornado.api.types.HalfFloat;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
@@ -40,11 +41,18 @@ public final class Fp8QuantKernels {
     private static final int QK_K = 256;
     private static final int Q4_0_BLOCK_BYTES = 18;
     private static final int Q4_1_BLOCK_BYTES = 20;
+    private static final int Q8_0_BLOCK_BYTES = 34;
     private static final int Q4_K_BLOCK_BYTES = 144;
+    private static final int Q5_K_BLOCK_BYTES = 176;
+    private static final int Q5_K_SCALES_OFFSET = 4;
+    private static final int Q5_K_QH_OFFSET = 16;
+    private static final int Q5_K_QS_OFFSET = 48;
     private static final int Q6_K_BLOCK_BYTES = 210;
     private static final int Q6_K_QH_OFFSET = 128;
     private static final int Q6_K_SCALES_OFFSET = 192;
     private static final int Q6_K_D_OFFSET = 208;
+    private static final int IQ4_XS_BLOCK_BYTES = 136;
+    private static final int IQ4_XS_QS_OFFSET = 8;
 
     private Fp8QuantKernels() {}
 
@@ -251,6 +259,221 @@ public final class Fp8QuantKernels {
     }
 
     /**
+     * Dequantizes Q5_K weights directly to OCP FP8 E4M3FN scaled by {@code invWeightScale}. Launch
+     * {@code n} threads.
+     */
+    public static void dequantizeQ5_KToFP8(
+            KernelContext context,
+            ByteArray w,
+            ByteArray out,
+            int destOffset,
+            int n,
+            float invWeightScale) {
+        int gid = context.globalIdx;
+        if (gid < n) {
+            int block = gid / QK_K;
+            int blockByteOffset = block * Q5_K_BLOCK_BYTES;
+            int withinBlock = gid - block * QK_K;
+            float d = w.getHalfFloat(blockByteOffset).getFloat32() * invWeightScale;
+            float dmin = w.getHalfFloat(blockByteOffset + 2).getFloat32() * invWeightScale;
+            int pairIndex = withinBlock / 64;
+            int posInPair = withinBlock - pairIndex * 64;
+            int highNibble = posInPair / 32;
+            int posInHalf = posInPair - highNibble * 32;
+            int subBlock = pairIndex * 2 + highNibble;
+            int qsByte =
+                    w.get(blockByteOffset + Q5_K_QS_OFFSET + pairIndex * 32 + posInHalf) & 0xFF;
+            int qhByte = w.get(blockByteOffset + Q5_K_QH_OFFSET + posInHalf) & 0xFF;
+            int q = ((qsByte >>> (highNibble * 4)) & 0xF) | (((qhByte >>> subBlock) & 1) << 4);
+            int scalesBase = blockByteOffset + Q5_K_SCALES_OFFSET;
+            int a = w.get(scalesBase + subBlock) & 0xFF;
+            int b = w.get(scalesBase + subBlock + 4) & 0xFF;
+            int c = w.get(scalesBase + subBlock - 4) & 0xFF;
+            int low = subBlock < 4 ? 1 : 0;
+            int sc = low * (a & 63) + (1 - low) * ((b & 0xF) | ((c >>> 6) << 4));
+            int m = low * (b & 63) + (1 - low) * (((b >>> 4) & 0xF) | ((a >>> 6) << 4));
+            out.set(destOffset + gid, floatToFp8E4M3(d * sc * q - dmin * m));
+        }
+    }
+
+    /**
+     * Dequantizes Q8_0 weights directly to OCP FP8 E4M3FN scaled by {@code invWeightScale}, using
+     * coalesced 32-bit packed writes (4 weights per thread, 1 {@code setInt} store per thread).
+     * Launch {@code n / 4} threads ({@code n} must be a multiple of 32).
+     */
+    public static void dequantizeQ8_0ToFP8Packed(
+            KernelContext context,
+            ByteArray w,
+            ByteArray out,
+            int destOffset,
+            int n,
+            float invWeightScale) {
+        int gid = context.globalIdx;
+        if (gid < (n >>> 2)) {
+            int elemBase = gid << 2;
+            int block = elemBase >>> 5;
+            int withinBlock = elemBase & 31;
+            int off = block * Q8_0_BLOCK_BYTES;
+            float d = w.getHalfFloat(off).getFloat32() * invWeightScale;
+            int qOff = off + 2 + withinBlock;
+            int packed =
+                    pack4Fp8(
+                            d * w.get(qOff),
+                            d * w.get(qOff + 1),
+                            d * w.get(qOff + 2),
+                            d * w.get(qOff + 3));
+            out.setInt(destOffset + elemBase, packed);
+        }
+    }
+
+    /**
+     * Dequantizes IQ4_XS weights directly to OCP FP8 E4M3FN scaled by {@code invWeightScale} (2
+     * weights per thread). Launch {@code n / 2} threads ({@code n} must be a multiple of 256).
+     */
+    public static void dequantizeIQ4_XSToFP8(
+            KernelContext context,
+            ByteArray w,
+            ByteArray out,
+            int destOffset,
+            int n,
+            float invWeightScale) {
+        int gid = context.globalIdx;
+        if (gid < (n >>> 1)) {
+            int block = gid >>> 7;
+            int b = gid & 127;
+            int g = b >>> 4;
+            int j = b & 15;
+            int off = block * IQ4_XS_BLOCK_BYTES;
+            float d = w.getHalfFloat(off).getFloat32() * invWeightScale;
+            int scalesH = w.getHalfFloat(off + 2).getHalfFloatValue() & 0xFFFF;
+            int low = w.get(off + 4 + (g >>> 1)) & 0xFF;
+            int ls = ((low >>> ((g & 1) << 2)) & 0xF) | (((scalesH >>> (g << 1)) & 3) << 4);
+            float scale = d * (ls - 32);
+            int packed = w.get(off + IQ4_XS_QS_OFFSET + b) & 0xFF;
+            int first = destOffset + block * QK_K + (g << 5) + j;
+            int qLo = packed & 0xF;
+            int qHi = packed >>> 4;
+            int wLo =
+                    qLo < 8
+                            ? (qLo < 4 ? 0xBFAD9881 : 0xF6EADDCF)
+                            : (qLo < 12 ? 0x26190D01 : 0x71594535);
+            int kLo = (wLo << (24 - ((qLo & 3) << 3))) >> 24;
+            int wHi =
+                    qHi < 8
+                            ? (qHi < 4 ? 0xBFAD9881 : 0xF6EADDCF)
+                            : (qHi < 12 ? 0x26190D01 : 0x71594535);
+            int kHi = (wHi << (24 - ((qHi & 3) << 3))) >> 24;
+            out.set(first, floatToFp8E4M3(scale * kLo));
+            out.set(first + 16, floatToFp8E4M3(scale * kHi));
+        }
+    }
+
+    /**
+     * Quantizes FP16 weights directly to OCP FP8 E4M3FN scaled by {@code invWeightScale}. Launch
+     * {@code n} threads.
+     */
+    public static void quantizeFP16WeightsToFP8(
+            KernelContext context,
+            HalfFloatArray w,
+            ByteArray out,
+            int destOffset,
+            int n,
+            float invWeightScale) {
+        int gid = context.globalIdx;
+        if (gid < n) {
+            out.set(destOffset + gid, floatToFp8E4M3(w.get(gid).getFloat32() * invWeightScale));
+        }
+    }
+
+    /**
+     * Dynamically row-scales FP32 activations {@code in[rows x cols]} directly into OCP FP8 E4M3FN
+     * {@code out8[rows x cols]}, recording {@code rowScale[r] = maxAbs(row r) / 448.0f}.
+     *
+     * <p>Worker: {@code rows} workgroups of {@link #LOCAL} threads.
+     */
+    public static void quantizeFP32ToFP8Scaled(
+            KernelContext ctx,
+            FloatArray in,
+            ByteArray out8,
+            FloatArray rowScale,
+            int rows,
+            int cols) {
+        int r = ctx.groupIdx;
+        int tid = ctx.localIdx;
+        if (r >= rows) {
+            return;
+        }
+        int base = r * cols;
+        float[] sharedMax = ctx.allocateFloatLocalArray(LOCAL);
+        float localMax = 0.0f;
+        for (int j = tid; j < cols; j += LOCAL) {
+            float v = TornadoMath.abs(in.get(base + j));
+            localMax = TornadoMath.max(localMax, v);
+        }
+        sharedMax[tid] = localMax;
+        ctx.localBarrier();
+        for (int stride = LOCAL >>> 1; stride > 0; stride >>>= 1) {
+            if (tid < stride) {
+                sharedMax[tid] = TornadoMath.max(sharedMax[tid], sharedMax[tid + stride]);
+            }
+            ctx.localBarrier();
+        }
+        float maxAbs = sharedMax[0];
+        float invScale = maxAbs > 0.0f ? (FP8_E4M3_MAX / maxAbs) : 0.0f;
+        if (tid == 0) {
+            rowScale.set(r, maxAbs > 0.0f ? (maxAbs / FP8_E4M3_MAX) : 0.0f);
+        }
+        for (int j = tid; j < cols; j += LOCAL) {
+            out8.set(base + j, floatToFp8E4M3(in.get(base + j) * invScale));
+        }
+    }
+
+    /**
+     * Dynamically row-scales FP32 activations {@code in[rows x cols]} into {@code [-1, 1]} FP16
+     * {@code out16[rows x cols]}, recording {@code rowScale[r] = maxAbs(row r)}. Guarantees {@code
+     * |out16| <= 1.0} so FP16 BLASLt outputs stay strictly below FP16 overflow when paired with
+     * {@link org.beehive.jitllm.backend.tornado.tensor.WeightAmaxScanner#safeGemmAlpha}.
+     *
+     * <p>Worker: {@code rows} workgroups of {@link #LOCAL} threads.
+     */
+    public static void quantizeFP32ToFP16Scaled(
+            KernelContext ctx,
+            FloatArray in,
+            HalfFloatArray out16,
+            FloatArray rowScale,
+            int rows,
+            int cols) {
+        int r = ctx.groupIdx;
+        int tid = ctx.localIdx;
+        if (r >= rows) {
+            return;
+        }
+        int base = r * cols;
+        float[] sharedMax = ctx.allocateFloatLocalArray(LOCAL);
+        float localMax = 0.0f;
+        for (int j = tid; j < cols; j += LOCAL) {
+            float v = TornadoMath.abs(in.get(base + j));
+            localMax = TornadoMath.max(localMax, v);
+        }
+        sharedMax[tid] = localMax;
+        ctx.localBarrier();
+        for (int stride = LOCAL >>> 1; stride > 0; stride >>>= 1) {
+            if (tid < stride) {
+                sharedMax[tid] = TornadoMath.max(sharedMax[tid], sharedMax[tid + stride]);
+            }
+            ctx.localBarrier();
+        }
+        float maxAbs = sharedMax[0];
+        float invScale = maxAbs > 0.0f ? (1.0f / maxAbs) : 0.0f;
+        if (tid == 0) {
+            rowScale.set(r, maxAbs);
+        }
+        for (int j = tid; j < cols; j += LOCAL) {
+            out16.set(base + j, new HalfFloat(in.get(base + j) * invScale));
+        }
+    }
+
+    /**
      * Dynamically row-scales FP16 activations {@code in[rows x cols]} into OCP FP8 E4M3FN {@code
      * out8[rows x cols]}, recording {@code rowScale[r] = maxAbs(row r) / 448.0f}.
      *
@@ -313,6 +536,28 @@ public final class Fp8QuantKernels {
             int r = gid / cols;
             float scale = rowScale.get(r) * matrixScale;
             out32.set(gid, in16.get(gid).getFloat32() * scale);
+        }
+    }
+
+    /**
+     * Widens an overflow-bounded FP16 GEMM output {@code in16[rows x cols]} and accumulates into
+     * FP32 residual {@code out32[rows x cols]}: {@code out32[r, c] += in16[r, c] * rowScale[r] *
+     * matrixScale}.
+     */
+    public static void widenScaledFP16ToFP32Residual(
+            KernelContext ctx,
+            HalfFloatArray in16,
+            FloatArray rowScale,
+            FloatArray out32,
+            int rows,
+            int cols,
+            float matrixScale) {
+        int gid = ctx.globalIdx;
+        int total = rows * cols;
+        if (gid < total) {
+            int r = gid / cols;
+            float scale = rowScale.get(r) * matrixScale;
+            out32.set(gid, out32.get(gid) + in16.get(gid).getFloat32() * scale);
         }
     }
 }

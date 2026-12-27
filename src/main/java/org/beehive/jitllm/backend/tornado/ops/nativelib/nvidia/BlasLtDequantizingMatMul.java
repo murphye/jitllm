@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.kernels.Fp8QuantKernels;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
 import org.beehive.jitllm.backend.tornado.ops.Fusion;
@@ -68,7 +69,14 @@ public final class BlasLtDequantizingMatMul implements Implementation {
 
     /** Quantized weight representations with direct FP8 dequantization kernels. */
     private static final Set<DataType> DECODED =
-            Set.of(DataType.Q4_0, DataType.Q4_1, DataType.Q4_K, DataType.Q6_K);
+            Set.of(
+                    DataType.Q4_0,
+                    DataType.Q4_1,
+                    DataType.Q4_K,
+                    DataType.Q5_K,
+                    DataType.Q6_K,
+                    DataType.Q8_0,
+                    DataType.IQ4_XS);
 
     /** Internal cuBLASLt/hipBLASLt workspace allocated per execution plan context (32 MiB). */
     private static final long LT_WORKSPACE_BYTES = 32L << 20;
@@ -96,9 +104,17 @@ public final class BlasLtDequantizingMatMul implements Implementation {
             return false;
         }
         for (MatMul m : matMuls) {
+            int blockSize =
+                    switch (m.dataType()) {
+                        case Q4_0, Q4_1, Q8_0 -> 32;
+                        case Q4_K, Q5_K, Q6_K, IQ4_XS -> 256;
+                        default -> 1;
+                    };
             if (!DECODED.contains(m.dataType())
+                    || (m.dataType() == DataType.Q8_0 && TensorCoreSupport.isInt8MmaCapable())
                     || m.batchSize() % 16 != 0
                     || m.columns() % 16 != 0
+                    || m.columns() % blockSize != 0
                     || m.rows() % 16 != 0) {
                 return false;
             }
@@ -225,13 +241,12 @@ public final class BlasLtDequantizingMatMul implements Implementation {
                     WorkerGridFactory.genericWorker(
                             rows * Fp8QuantKernels.LOCAL, Fp8QuantKernels.LOCAL));
 
-            // 2. Compute joint weight amax and decode each projection directly into FP8 scratch.
+            // 2. Compute joint weight amax from the host GGUF layout (WeightPrepacker only
+            // rearranges the device buffer, leaving host bytes unchanged) and decode each
+            // projection directly into FP8 scratch.
             float amaxW = 1e-6f;
             for (TornadoTensor tensor : w) {
-                amaxW =
-                        Math.max(
-                                amaxW,
-                                WeightAmaxScanner.amax(tensor, prepacking.prepacked(tensor)));
+                amaxW = Math.max(amaxW, WeightAmaxScanner.amax(tensor, false));
             }
             float invWeightScale = Fp8QuantKernels.FP8_E4M3_MAX / amaxW;
             int offset = 0;
@@ -286,10 +301,22 @@ public final class BlasLtDequantizingMatMul implements Implementation {
                 int at,
                 int n,
                 float invWeightScale) {
-            boolean packedQ4k = w.dataType() == DataType.Q4_K && !prepacking.prepacked(w);
-            auxGrids.put(
-                    graph.getTaskGraphName() + "." + task, elementwiseAny(packedQ4k ? n / 8 : n));
-            if (prepacking.prepacked(w)) {
+            boolean prepackedQ4 = prepacking.prepackedQ4(w);
+            if (!prepackedQ4 && prepacking.prepacked(w)) {
+                throw WeightPrepacking.noPrepackedKernel(
+                        "cuBLASLt-FP8 decode of '" + task + "' (" + w.dataType() + ")");
+            }
+            int lanes =
+                    !prepackedQ4
+                            ? switch (w.dataType()) {
+                                case Q4_K -> n / 8;
+                                case Q8_0 -> n / 4;
+                                case IQ4_XS -> n / 2;
+                                default -> n;
+                            }
+                            : n;
+            auxGrids.put(graph.getTaskGraphName() + "." + task, elementwiseAny(lanes));
+            if (prepackedQ4) {
                 graph.task(
                         task,
                         Fp8QuantKernels::dequantizeQ4_0PackedToFP8,
@@ -333,10 +360,40 @@ public final class BlasLtDequantizingMatMul implements Implementation {
                                 at,
                                 n,
                                 invWeightScale);
+                case Q5_K ->
+                        graph.task(
+                                task,
+                                Fp8QuantKernels::dequantizeQ5_KToFP8,
+                                context,
+                                w.asByteArray(),
+                                weightScratch8,
+                                at,
+                                n,
+                                invWeightScale);
                 case Q6_K ->
                         graph.task(
                                 task,
                                 Fp8QuantKernels::dequantizeQ6_KToFP8,
+                                context,
+                                w.asByteArray(),
+                                weightScratch8,
+                                at,
+                                n,
+                                invWeightScale);
+                case Q8_0 ->
+                        graph.task(
+                                task,
+                                Fp8QuantKernels::dequantizeQ8_0ToFP8Packed,
+                                context,
+                                w.asByteArray(),
+                                weightScratch8,
+                                at,
+                                n,
+                                invWeightScale);
+                case IQ4_XS ->
+                        graph.task(
+                                task,
+                                Fp8QuantKernels::dequantizeIQ4_XSToFP8,
                                 context,
                                 w.asByteArray(),
                                 weightScratch8,
@@ -349,7 +406,8 @@ public final class BlasLtDequantizingMatMul implements Implementation {
                                         + w.dataType()
                                         + " ("
                                         + task
-                                        + "); expected Q4_0, Q4_1, Q4_K or Q6_K");
+                                        + "); expected Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0 or"
+                                        + " IQ4_XS");
             }
         }
 

@@ -1043,4 +1043,59 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
                     batch ? Qwen4ExpTasks.batchRows(d, rows) : Qwen4ExpTasks.matVecGrid(w, n, d));
         }
     }
+
+    @Override
+    public BatchProjectionBounds batchProjectionBounds(int firstLayer, int endLayer) {
+        if (!batch) {
+            return BatchProjectionBounds.NONE;
+        }
+        int hcCount = hc();
+        int hcDim = hcDim();
+        int lowRank = hp.hcLowRank();
+        long widestW = 0L;
+        int widestIn = 0;
+        int widestOut = 0;
+        boolean hasQuant = false;
+        for (int l = firstLayer; l < endLayer; l++) {
+            for (HyperConnection hc : new HyperConnection[] {weights.hcAttn[l], weights.hcFfn[l]}) {
+                if (hc == null) {
+                    continue;
+                }
+                if (hc.down() != null && lowRank % 16 == 0 && hcDim % 16 == 0) {
+                    widestW = Math.max(widestW, (long) hcDim * lowRank);
+                    widestIn = Math.max(widestIn, hcDim);
+                    widestOut = Math.max(widestOut, lowRank);
+                    hasQuant |= hc.down().dataType() != DataType.F16;
+                }
+                if (hc.up() != null && hcDim % 16 == 0 && lowRank % 16 == 0) {
+                    widestW = Math.max(widestW, (long) lowRank * hcDim);
+                    widestIn = Math.max(widestIn, lowRank);
+                    widestOut = Math.max(widestOut, hcDim);
+                    hasQuant |= hc.up().dataType() != DataType.F16;
+                }
+                if (hc.inject() != null && hcCount % 16 == 0 && hcDim % 16 == 0) {
+                    widestW = Math.max(widestW, (long) hcDim * hcCount);
+                    widestIn = Math.max(widestIn, hcDim);
+                    widestOut = Math.max(widestOut, hcCount);
+                    hasQuant |= hc.inject().dataType() != DataType.F16;
+                }
+            }
+            if (pleAt(l)) {
+                int embDim = hp.pleEmbeddingDim();
+                if (embDim % 16 == 0 && hcDim % 16 == 0) {
+                    widestW = Math.max(widestW, (long) embDim * hcDim);
+                    widestIn = Math.max(widestIn, embDim);
+                    widestOut = Math.max(widestOut, hcDim);
+                    hasQuant |= weights.ple.key().dataType() != DataType.F16;
+                }
+                if (embDim % 16 == 0 && dim % 16 == 0) {
+                    widestW = Math.max(widestW, (long) embDim * dim);
+                    widestIn = Math.max(widestIn, embDim);
+                    widestOut = Math.max(widestOut, dim);
+                    hasQuant |= weights.ple.value().dataType() != DataType.F16;
+                }
+            }
+        }
+        return new BatchProjectionBounds(widestW, widestIn, widestOut, hasQuant);
+    }
 }

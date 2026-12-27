@@ -39,9 +39,9 @@ import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
  * the JIT kernels run. On CUDA the native path replaces batched-prefill projections with cuBLAS
  * GEMMs over contiguous weight copies (and the first chunk's attention with cuDNN where it is
  * usable), which costs device memory beside the weights. On HIP the same projections run on
- * hipBLAS, for Qwen3; the attention stays on the JIT kernels. On Metal it runs the batched prefill's
- * attention and projections on Apple MLX ({@link MlxPrefill}). {@code --no-native-libraries} keeps
- * the JIT kernels.
+ * hipBLAS, for Qwen3; the attention stays on the JIT kernels. On Metal it runs the batched
+ * prefill's attention and projections on Apple MLX ({@link MlxPrefill}). {@code
+ * --no-native-libraries} keeps the JIT kernels.
  *
  * <p>Which families and weights have a path on which backend is each provider's answer ({@code
  * TornadoPlanProvider.nativeLibraryWeights}); nothing here lists them.
@@ -78,6 +78,9 @@ public final class NativeLibrarySupport {
                 noteInstall("hipBLAS", "falling back to the JIT kernels");
                 return policy;
             }
+            if (runtimeUnsupported(combination, policy).isPresent()) {
+                return policy;
+            }
             return ExecutionPolicy.from(policy).nativeLibraries(true).build();
         }
         boolean metal = BackendId.METAL.equals(combination.backend());
@@ -104,6 +107,9 @@ public final class NativeLibrarySupport {
                     NativePrefillSupport.cublasTooOld(TornadoDevices.targetCudaComputeCapability());
             if (tooOld.isPresent()) {
                 notice(tooOld.get() + "; falling back to the JIT kernels");
+                return policy;
+            }
+            if (runtimeUnsupported(combination, policy).isPresent()) {
                 return policy;
             }
         }
@@ -207,6 +213,8 @@ public final class NativeLibrarySupport {
             } else if (BackendId.HIP.equals(combination.backend())) {
                 if (!NativePrefillSupport.cublasAvailable()) {
                     reason = Optional.of("hipBLAS could not be loaded in this process");
+                } else {
+                    reason = runtimeUnsupported(combination, policy);
                 }
             } else if (!NativePrefillSupport.cublasLtResolvable()) {
                 reason =
@@ -220,12 +228,21 @@ public final class NativeLibrarySupport {
                 reason =
                         NativePrefillSupport.cublasTooOld(
                                 TornadoDevices.targetCudaComputeCapability());
+                if (reason.isEmpty()) {
+                    reason = runtimeUnsupported(combination, policy);
+                }
             }
         }
         reason.ifPresent(
                 r -> {
                     throw new UnsupportedOperationException(refusal(combination, r));
                 });
+    }
+
+    private static Optional<String> runtimeUnsupported(
+            Combination combination, ExecutionPolicy policy) {
+        return TornadoPlanRegistry.provider(combination.architecture())
+                .flatMap(provider -> provider.nativeLibraryRuntimeUnsupported(combination, policy));
     }
 
     /** The refusal: the combination, why, and how to run with the JIT kernels instead. */

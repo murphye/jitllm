@@ -65,6 +65,21 @@ public interface Qwen35LayerFrame {
     default void batchProjector(BatchProjector projector) {}
 
     /**
+     * Largest projection dimensions emitted via {@link BatchProjector} across {@code [firstLayer,
+     * endLayer)} so shared native BLASLt scratch buffers can be sized once before layer graphs are
+     * built.
+     */
+    record BatchProjectionBounds(
+            long widestWeights, int widestInputs, int widestOutputs, boolean hasQuantizedWeights) {
+        public static final BatchProjectionBounds NONE = new BatchProjectionBounds(0L, 0, 0, false);
+    }
+
+    /** Projection bounds for {@link BatchProjector} across {@code [firstLayer, endLayer)}. */
+    default BatchProjectionBounds batchProjectionBounds(int firstLayer, int endLayer) {
+        return BatchProjectionBounds.NONE;
+    }
+
+    /**
      * A paged key/value sequence as the attention kernels address one: which positions, through
      * which block table, in which layer and with which block geometry.
      */

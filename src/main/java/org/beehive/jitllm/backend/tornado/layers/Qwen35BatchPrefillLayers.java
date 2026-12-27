@@ -29,6 +29,7 @@ import org.beehive.jitllm.backend.tornado.kernels.NativeProjectionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchPrefillSimdgroupAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen35Q8KvKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TensorCoreAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
@@ -1181,13 +1182,53 @@ public class Qwen35BatchPrefillLayers
         return state.usesFp16KeyValueCache();
     }
 
-    /** The key store the graphs bind, whichever precision it is in. */
+    /** Whether this state's key/value store is Q8_0 block-quantized. */
+    private boolean q8Kv() {
+        return state.usesQ8_0KeyValueCache();
+    }
+
+    /** Whether each KV layer holds its own device array instead of one flat array. */
+    private boolean perLayerKv() {
+        return state.usesPerLayerKeyValueCache();
+    }
+
+    /** The flat key store when {@link #perLayerKv()} is false. */
     private Object keyStore() {
         return fp16Kv() ? state.workspace.wrapKeyCacheFP16 : state.workspace.wrapKeyCache;
     }
 
     private Object valueStore() {
         return fp16Kv() ? state.workspace.wrapValueCacheFP16 : state.workspace.wrapValueCache;
+    }
+
+    private Object layerKeyStore(int kvLayer) {
+        if (q8Kv()) {
+            return state.workspace.wrapKeyCacheQ8PerLayer[kvLayer];
+        }
+        return state.workspace.wrapKeyCacheFP16PerLayer[kvLayer];
+    }
+
+    private Object layerValueStore(int kvLayer) {
+        if (q8Kv()) {
+            return state.workspace.wrapValueCacheQ8PerLayer[kvLayer];
+        }
+        return state.workspace.wrapValueCacheFP16PerLayer[kvLayer];
+    }
+
+    private HalfFloatArray fp16KeyArray(int kvLayer) {
+        return state.workspace.wrapKeyCacheFP16PerLayer != null
+                ? state.workspace.wrapKeyCacheFP16PerLayer[kvLayer]
+                : state.workspace.wrapKeyCacheFP16;
+    }
+
+    private HalfFloatArray fp16ValueArray(int kvLayer) {
+        return state.workspace.wrapValueCacheFP16PerLayer != null
+                ? state.workspace.wrapValueCacheFP16PerLayer[kvLayer]
+                : state.workspace.wrapValueCacheFP16;
+    }
+
+    private int kvLayerArg(int kvLayer) {
+        return perLayerKv() ? 0 : kvLayer;
     }
 
     private TornadoTensor require(TornadoTensor[] tensors, int layer, String role) {
@@ -2369,12 +2410,23 @@ public class Qwen35BatchPrefillLayers
             frame.appendBlockOutput(layer, context, layerIndex, true, name -> name);
         }
 
-        layer.persistOnDevice(
-                state.workspace.wrapXBatch,
-                keyStore(),
-                valueStore(),
-                state.workspace.wrapConvState,
-                state.workspace.wrapDeltaState);
+        if (perLayerKv()) {
+            layer.persistOnDevice(
+                    state.workspace.wrapXBatch,
+                    state.workspace.wrapConvState,
+                    state.workspace.wrapDeltaState);
+            if (!config.isRecurrentLayer(layerIndex)) {
+                int kvLayer = config.keyValueLayerIndex(layerIndex);
+                layer.persistOnDevice(layerKeyStore(kvLayer), layerValueStore(kvLayer));
+            }
+        } else {
+            layer.persistOnDevice(
+                    state.workspace.wrapXBatch,
+                    keyStore(),
+                    valueStore(),
+                    state.workspace.wrapConvState,
+                    state.workspace.wrapDeltaState);
+        }
         int firstAttn = firstAttentionLayer();
         if (firstAttn < 0 || layerIndex >= firstAttn) {
             layer.persistOnDevice(state.workspace.wrapBlockTable);
@@ -2733,7 +2785,23 @@ public class Qwen35BatchPrefillLayers
 
         // Every row's key and value written before any row attends: a row may read an earlier
         // row's entry, and the append is what puts it there.
-        if (fp16Kv()) {
+        int kvLayerIdx = kvLayerArg(kvLayer);
+        if (q8Kv()) {
+            layer.task(
+                    "attn_kv_append",
+                    Qwen35Q8KvKernels::appendKeyValueBatchQ8_0Paged,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    state.workspace.wrapKBatch,
+                    state.workspace.wrapVBatch,
+                    state.workspace.wrapKeyCacheQ8PerLayer[kvLayer],
+                    state.workspace.wrapValueCacheQ8PerLayer[kvLayer],
+                    state.workspace.wrapBlockTable,
+                    kvDim,
+                    kvLayerIdx,
+                    state.kvBlockCfg,
+                    state.kvBlockStride);
+        } else if (fp16Kv()) {
             layer.task(
                     "attn_kv_append",
                     Qwen35BatchKernels::appendKeyValueBatchFP16Paged,
@@ -2741,11 +2809,11 @@ public class Qwen35BatchPrefillLayers
                     state.workspace.batchStartPosHolder,
                     state.workspace.wrapKBatch,
                     state.workspace.wrapVBatch,
-                    state.workspace.wrapKeyCacheFP16,
-                    state.workspace.wrapValueCacheFP16,
+                    fp16KeyArray(kvLayer),
+                    fp16ValueArray(kvLayer),
                     state.workspace.wrapBlockTable,
                     kvDim,
-                    kvLayer,
+                    kvLayerIdx,
                     state.kvBlockCfg,
                     state.kvBlockStride);
         } else {
@@ -2760,7 +2828,7 @@ public class Qwen35BatchPrefillLayers
                     state.workspace.wrapValueCache,
                     state.workspace.wrapBlockTable,
                     kvDim,
-                    kvLayer,
+                    kvLayerIdx,
                     state.kvBlockCfg,
                     state.kvBlockStride);
         }
@@ -2769,7 +2837,25 @@ public class Qwen35BatchPrefillLayers
                 frame() == null
                         ? state.workspace.batchStartPosHolder
                         : frame().denseRows(layerIndex, state.workspace.batchStartPosHolder);
-        if (fragmentAttention(headDim)) {
+        if (q8Kv()) {
+            layer.task(
+                    "attention",
+                    Qwen35Q8KvKernels::attentionBatchDenseQ8_0Paged,
+                    context,
+                    attentionRows,
+                    state.workspace.wrapAttnQBatch,
+                    state.workspace.wrapKeyCacheQ8PerLayer[kvLayer],
+                    state.workspace.wrapValueCacheQ8PerLayer[kvLayer],
+                    state.workspace.wrapXbBatch,
+                    config.numberOfHeads(),
+                    headDim,
+                    kvDim,
+                    config.kvMul(),
+                    kvLayerIdx,
+                    state.workspace.wrapBlockTable,
+                    state.kvBlockCfg,
+                    state.kvBlockStride);
+        } else if (fragmentAttention(headDim)) {
             appendFragmentAttention(layer, kvLayer, attentionRows);
         } else if (scoredAttention()) {
             // Each dot product once, kept in the state's score scratch for the two later passes.
@@ -2792,14 +2878,14 @@ public class Qwen35BatchPrefillLayers
                         context,
                         attentionRows,
                         state.workspace.wrapAttnQBatch,
-                        state.workspace.wrapKeyCacheFP16,
-                        state.workspace.wrapValueCacheFP16,
+                        fp16KeyArray(kvLayer),
+                        fp16ValueArray(kvLayer),
                         state.workspace.wrapXbBatch,
                         config.numberOfHeads(),
                         headDim,
                         kvDim,
                         config.kvMul(),
-                        kvLayer,
+                        kvLayerIdx,
                         state.workspace.wrapBlockTable,
                         state.kvBlockCfg,
                         state.kvBlockStride,
@@ -2816,14 +2902,14 @@ public class Qwen35BatchPrefillLayers
                         context,
                         attentionRows,
                         state.workspace.wrapAttnQBatch,
-                        state.workspace.wrapKeyCacheFP16,
-                        state.workspace.wrapValueCacheFP16,
+                        fp16KeyArray(kvLayer),
+                        fp16ValueArray(kvLayer),
                         state.workspace.wrapXbBatch,
                         config.numberOfHeads(),
                         headDim,
                         kvDim,
                         config.kvMul(),
-                        kvLayer,
+                        kvLayerIdx,
                         state.workspace.wrapBlockTable,
                         state.kvBlockCfg,
                         state.kvBlockStride,
@@ -2839,14 +2925,14 @@ public class Qwen35BatchPrefillLayers
                     context,
                     attentionRows,
                     state.workspace.wrapAttnQBatch,
-                    state.workspace.wrapKeyCacheFP16,
-                    state.workspace.wrapValueCacheFP16,
+                    fp16KeyArray(kvLayer),
+                    fp16ValueArray(kvLayer),
                     state.workspace.wrapXbBatch,
                     config.numberOfHeads(),
                     headDim,
                     kvDim,
                     config.kvMul(),
-                    kvLayer,
+                    kvLayerIdx,
                     state.workspace.wrapBlockTable,
                     state.kvBlockCfg,
                     state.kvBlockStride);
@@ -2857,14 +2943,14 @@ public class Qwen35BatchPrefillLayers
                     context,
                     attentionRows,
                     state.workspace.wrapAttnQBatch,
-                    state.workspace.wrapKeyCacheFP16,
-                    state.workspace.wrapValueCacheFP16,
+                    fp16KeyArray(kvLayer),
+                    fp16ValueArray(kvLayer),
                     state.workspace.wrapXbBatch,
                     config.numberOfHeads(),
                     headDim,
                     kvDim,
                     config.kvMul(),
-                    kvLayer,
+                    kvLayerIdx,
                     state.workspace.wrapBlockTable,
                     state.kvBlockCfg,
                     state.kvBlockStride,
@@ -2883,7 +2969,7 @@ public class Qwen35BatchPrefillLayers
                     headDim,
                     kvDim,
                     config.kvMul(),
-                    kvLayer,
+                    kvLayerIdx,
                     state.workspace.wrapBlockTable,
                     state.kvBlockCfg,
                     state.kvBlockStride,
@@ -2898,7 +2984,7 @@ public class Qwen35BatchPrefillLayers
                             new Qwen35LayerFrame.KeyValuePages(
                                     state.workspace.batchStartPosHolder,
                                     state.workspace.wrapBlockTable,
-                                    kvLayer,
+                                    kvLayerIdx,
                                     state.kvBlockCfg,
                                     state.kvBlockStride));
         }
@@ -3324,6 +3410,13 @@ public class Qwen35BatchPrefillLayers
             // narrow family's graph binds this graph's copy instead of allocating its own.
             tensors.add(weights.freq_cis_realFlat.asFloatArray());
             tensors.add(weights.freq_cis_imagFlat.asFloatArray());
+            if (perLayerKv()) {
+                int kvLayer = config.keyValueLayerIndex(layerIndex);
+                layer.transferToDevice(
+                        DataTransferMode.FIRST_EXECUTION,
+                        layerKeyStore(kvLayer),
+                        layerValueStore(kvLayer));
+            }
         }
         state.workspace.prepacker.configureGraphInputs(
                 layer, state.workspace.prepacking, tensors.toArray());
@@ -3401,9 +3494,10 @@ public class Qwen35BatchPrefillLayers
                     state.workspace.wrapKBatch,
                     state.workspace.wrapVBatch,
                     state.workspace.wrapXbBatch,
-                    state.workspace.wrapHbBatch,
-                    keyStore(),
-                    valueStore());
+                    state.workspace.wrapHbBatch);
+            if (!perLayerKv()) {
+                layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, keyStore(), valueStore());
+            }
             layer.transferToDevice(
                     DataTransferMode.FIRST_EXECUTION,
                     state.workspace.wrapSsmQkvBatch,
@@ -3457,9 +3551,10 @@ public class Qwen35BatchPrefillLayers
                     state.workspace.wrapVBatch,
                     state.workspace.wrapXbBatch,
                     state.workspace.wrapHbBatch,
-                    keyStore(),
-                    valueStore(),
                     state.workspace.batchStartPosHolder);
+            if (!perLayerKv()) {
+                layer.consumeFromDevice(predecessor, keyStore(), valueStore());
+            }
             int firstAttn = firstAttentionLayer();
             if (firstAttn == layerIndex) {
                 layer.transferToDevice(
@@ -3581,13 +3676,14 @@ public class Qwen35BatchPrefillLayers
                 qDim,
                 qDim,
                 batchSize * qDim);
+        int kvLayerIdx = kvLayerArg(kvLayer);
         layer.task(
                 "attn_vtail",
                 FragmentAttentionKernels::zeroPagedValueTail,
                 context,
                 rows,
-                state.workspace.wrapValueCacheFP16,
-                kvLayer,
+                fp16ValueArray(kvLayer),
+                kvLayerIdx,
                 config.kvDim(),
                 state.workspace.wrapBlockTable,
                 state.kvBlockCfg,
@@ -3598,8 +3694,8 @@ public class Qwen35BatchPrefillLayers
                 context,
                 rows,
                 fragmentQueries,
-                state.workspace.wrapKeyCacheFP16,
-                state.workspace.wrapValueCacheFP16,
+                fp16KeyArray(kvLayer),
+                fp16ValueArray(kvLayer),
                 fragmentPartialO,
                 fragmentPartialML,
                 heads,
@@ -3608,7 +3704,7 @@ public class Qwen35BatchPrefillLayers
                 batchSize / FragmentAttentionKernels.ROWS,
                 splits,
                 (float) (1.0 / Math.sqrt(256)),
-                kvLayer,
+                kvLayerIdx,
                 config.kvDim(),
                 state.workspace.wrapBlockTable,
                 state.kvBlockCfg,
@@ -3765,7 +3861,14 @@ public class Qwen35BatchPrefillLayers
                 WorkerGridFactory.genericWorker(
                         batchSize * config.numberOfHeads() * (config.ropeDimensionCount() / 2), 32);
         WorkerGrid kvAppend =
-                WorkerGridFactory.genericWorker(batchSize * config.kvDim(), ELEMENTWISE_LOCAL);
+                q8Kv()
+                        ? WorkerGridFactory.genericWorker(
+                                batchSize
+                                        * (config.kvDim() / Qwen35Q8KvKernels.WARP)
+                                        * Qwen35Q8KvKernels.WARP,
+                                Qwen35Q8KvKernels.WARP)
+                        : WorkerGridFactory.genericWorker(
+                                batchSize * config.kvDim(), ELEMENTWISE_LOCAL);
         // One workgroup per (row, head); the workgroup's lanes split the causal range. The
         // tensor-core kernel: one per (16-query tile, head).
         boolean tensorCore = tensorCoreAttention(config.headSize());
@@ -3773,12 +3876,15 @@ public class Qwen35BatchPrefillLayers
                 tensorCore && wideTensorCoreAttention()
                         ? Qwen35BatchKernels.TC32_QUERIES
                         : Qwen35Configuration.ATTENTION_TILE_ROWS;
-        int attentionLocal = tensorCore && wideTensorCoreAttention() ? TC32_LOCAL : ATTENTION_LOCAL;
+        int attentionLocal =
+                q8Kv()
+                        ? Qwen35Q8KvKernels.WARP
+                        : (tensorCore && wideTensorCoreAttention() ? TC32_LOCAL : ATTENTION_LOCAL);
         int attentionGroups =
-                tensorCore
+                !q8Kv() && tensorCore
                         ? (batchSize / attentionRows) * config.numberOfHeads()
                         : batchSize * config.numberOfHeads();
-        if (!tensorCore && !scoredAttention() && simdgroupAttention(headDim)) {
+        if (!q8Kv() && !tensorCore && !scoredAttention() && simdgroupAttention(headDim)) {
             int tile = Qwen35BatchPrefillSimdgroupAttentionKernels.QUERY_TILE;
             attentionLocal = Qwen35BatchPrefillSimdgroupAttentionKernels.THREADS;
             attentionGroups = ((batchSize + tile - 1) / tile) * config.numberOfHeads();

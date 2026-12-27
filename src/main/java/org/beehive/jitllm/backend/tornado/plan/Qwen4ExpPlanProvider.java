@@ -17,19 +17,29 @@
  */
 package org.beehive.jitllm.backend.tornado.plan;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.layers.FP16Projections;
+import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35MoeBatchFeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpExpertStaging;
+import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
 import org.beehive.jitllm.backend.tornado.plan.components.Qwen4ExpPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.scheduling.BatchPrefillGemmPolicy;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
 import org.beehive.jitllm.inference.state.State;
+import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.Model;
+import org.beehive.jitllm.model.loader.Qwen4ExpModelLoader;
+import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.model.qwen4exp.Qwen4Exp;
+import org.beehive.jitllm.model.qwen4exp.Qwen4ExpHyperparameters;
 import org.beehive.jitllm.runtime.model.ArchitectureId;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import org.beehive.jitllm.runtime.tensor.DataType;
@@ -110,8 +120,12 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
     public State stageState(
             Model model, State session, int firstLayer, int endLayer, int prefillBatchSize) {
         State stage =
-                TornadoPlanProvider.super.stageState(
-                        model, session, firstLayer, endLayer, prefillBatchSize);
+                State.withKeyValueLayerRange(
+                        firstLayer,
+                        endLayer,
+                        () ->
+                                TornadoPlanProvider.super.stageState(
+                                        model, session, firstLayer, endLayer, prefillBatchSize));
         if (session.workspace.wrapQwen4TokenInfo != null) {
             stage.workspace.wrapQwen4TokenInfo = session.workspace.wrapQwen4TokenInfo;
         }
@@ -159,9 +173,187 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
         return Optional.empty();
     }
 
+    @Override
+    public Optional<String> q8_0KeyValueUnsupported(Combination c) {
+        return Qwen35PlanProvider.q8_0KeyValueOn(c);
+    }
+
     /** The qwen35 attention kernels it runs read and write the FP16 cache on Metal too. */
     @Override
     public Optional<String> metalFp16KeyValueUnsupported(Combination c) {
         return Optional.empty();
+    }
+
+    @Override
+    public long extraDeviceStateBytes(Configuration config, Path modelFile) throws IOException {
+        if (!(config instanceof Qwen35Configuration q35) || modelFile == null) {
+            return 0L;
+        }
+        Qwen4ExpHyperparameters hp =
+                Qwen4ExpModelLoader.readHyperparameters(modelFile, q35.numberOfLayers());
+        return deviceStateBytes(q35, hp);
+    }
+
+    /**
+     * Exact device bytes allocated by {@code Qwen4ExpState} beyond {@code Qwen35State} for
+     * single-token / persistent state: sparse-attention block keys ({@code wrapIndexBlockKeys}),
+     * open-block ring ({@code wrapIndexRing}), PLE convolution history ({@code wrapPleHistory}),
+     * and per-token hyper-connection / PLE / indexer scratch.
+     */
+    public static long deviceStateBytes(Qwen35Configuration config, Qwen4ExpHyperparameters hp) {
+        int layers = config.numberOfLayers();
+        long dim = config.dim();
+        long hcDim = hp.hcDim(config.dim());
+        long embDim = Math.max(1, hp.pleEmbeddingDim());
+        long pleHist = Math.max(1, hp.pleConvHistory()) * hcDim;
+        long singleTokenFloats =
+                hcDim * 3L // wrapHcResidual, wrapHcNormed, wrapHcGate
+                        + hp.hcLowRank()
+                        + hp.hcCount()
+                        + embDim
+                        + hcDim * 4L // pleKey, pleQuery, pleGated, pleNormalized
+                        + dim // pleValue
+                        + pleHist;
+        long bytes = singleTokenFloats * Float.BYTES;
+        int blocks = hp.indexBlocks(layers, config.contextLength());
+        if (blocks > 0) {
+            long sparse = hp.sparseLayers(layers);
+            long ratio = hp.largestCompressRatio(layers);
+            long headDim = hp.indexerHeadDim();
+            long indexerFloats =
+                    (long) hp.indexerHeads() * headDim // wrapIndexQuery
+                            + headDim // wrapIndexKey
+                            + sparse * ratio * headDim // wrapIndexRing
+                            + sparse * blocks * headDim // wrapIndexBlockKeys
+                            + blocks; // wrapIndexScores
+            long indexerInts = (hp.indexerTopK() / 2L + 1L) + 2L;
+            bytes += indexerFloats * Float.BYTES + indexerInts * Integer.BYTES;
+        }
+        return bytes;
+    }
+
+    @Override
+    public Optional<BatchPrefillWorkspace> batchPrefillWorkspace(
+            DataType weights,
+            boolean uniformLayerProjections,
+            Configuration config,
+            Path modelFile,
+            int batchSize,
+            ExecutionPolicy policy,
+            boolean fp16Cache)
+            throws IOException {
+        if (!(config instanceof Qwen35Configuration q35) || batchSize <= 1 || modelFile == null) {
+            return Optional.empty();
+        }
+        Qwen4ExpHyperparameters hp =
+                Qwen4ExpModelLoader.readHyperparameters(modelFile, q35.numberOfLayers());
+        long residentWeights =
+                PrefillFragments.enabled() && batchSize % 128 == 0
+                        ? Qwen4ExpModelLoader.residentQ8FragmentWeights(modelFile, q35, hp)
+                        : 0L;
+        return Optional.of(batchPrefillWorkspace(q35, hp, batchSize, policy, residentWeights));
+    }
+
+    /**
+     * Exact batched-prefill workspace for {@code qwen4exp}: hyper-connection & PLE chunk scratch,
+     * tiled indexer score scratch ({@code min(batch, 64) * indexBlocks}), and (on HIP matrix
+     * fragments) optional resident decoded FP16 trunk/hyper-connection projections.
+     */
+    public static BatchPrefillWorkspace batchPrefillWorkspace(
+            Qwen35Configuration config,
+            Qwen4ExpHyperparameters hp,
+            DataType weights,
+            int batchSize,
+            ExecutionPolicy policy) {
+        long residentWeights =
+                (weights == DataType.Q8_0 || weights == DataType.IQ4_XS)
+                                && PrefillFragments.enabled()
+                                && batchSize % 128 == 0
+                        ? hybridQ8FragmentWeights(config, hp)
+                        : 0L;
+        return batchPrefillWorkspace(config, hp, batchSize, policy, residentWeights);
+    }
+
+    private static BatchPrefillWorkspace batchPrefillWorkspace(
+            Qwen35Configuration config,
+            Qwen4ExpHyperparameters hp,
+            int batchSize,
+            ExecutionPolicy policy,
+            long residentWeights) {
+        int layers = config.numberOfLayers();
+        long dim = config.dim();
+        long hcDim = hp.hcDim(config.dim());
+        long embDim = Math.max(1, hp.pleEmbeddingDim());
+        long batchFloats =
+                (long) batchSize
+                        * (hcDim * 7L // residual, normed, gate, pleKey/Query/Gated/Normalized
+                                + hp.hcLowRank()
+                                + hp.hcCount()
+                                + embDim
+                                + dim);
+        long batchBytes = batchFloats * Float.BYTES;
+        if (hcDim > config.hiddenDim()) {
+            long padded = ((batchSize + 15L) / 16L) * 16L;
+            batchBytes += padded * (hcDim - config.hiddenDim()) * Short.BYTES;
+        }
+        int blocks = hp.indexBlocks(layers, config.contextLength());
+        if (blocks > 0) {
+            long headDim = hp.indexerHeadDim();
+            long scoreRows = Math.min(batchSize, TornadoWorkspaces.QWEN4_INDEX_SCORE_TILE_ROWS);
+            long idxFloats =
+                    (long) batchSize * hp.indexerHeads() * headDim
+                            + (long) batchSize * headDim
+                            + scoreRows * blocks;
+            long idxInts = (long) batchSize * (hp.indexerTopK() / 2L + 1L) + batchSize + 3L;
+            batchBytes += idxFloats * Float.BYTES + idxInts * Integer.BYTES;
+        }
+        if (residentWeights > 0L) {
+            long residentBytes = FP16Projections.residentBytes(residentWeights);
+            return new BatchPrefillWorkspace(
+                    residentWeights, batchBytes + residentBytes, batchBytes);
+        }
+        return new BatchPrefillWorkspace(0L, batchBytes, batchBytes);
+    }
+
+    /**
+     * Hybrid {@code qwen4exp} trunk, hyper-connection, and PLE weight elements matching {@code
+     * q8FragmentShape} ({@code outputs % 128 == 0 && inputs % 32 == 0}), used when no GGUF file
+     * descriptors are available (e.g. unit tests).
+     */
+    public static long hybridQ8FragmentWeights(
+            Qwen35Configuration config, Qwen4ExpHyperparameters hp) {
+        int dim = config.dim();
+        int hcDim = hp.hcDim(dim);
+        int maxInput = Math.max(config.hiddenDim(), hcDim);
+        long attnPerLayer =
+                fragmentWeight(dim, config.queryGateDim(), maxInput)
+                        + 2L * fragmentWeight(dim, config.kvDim(), maxInput)
+                        + fragmentWeight(config.attentionOutputInputDim(), dim, maxInput);
+        long recPerLayer =
+                fragmentWeight(dim, config.deltaNetConvDim(), maxInput)
+                        + fragmentWeight(dim, config.deltaNetValueDim(), maxInput)
+                        + 2L * fragmentWeight(dim, config.numberOfValueHeads(), maxInput)
+                        + fragmentWeight(config.deltaNetValueDim(), dim, maxInput);
+        long hcPerLayer =
+                2L
+                        * (fragmentWeight(hcDim, hp.hcLowRank(), maxInput)
+                                + fragmentWeight(hp.hcLowRank(), hcDim, maxInput)
+                                + fragmentWeight(hcDim, hp.hcCount(), maxInput));
+        long total =
+                (long) config.numberOfAttentionLayers() * attnPerLayer
+                        + (long) config.recurrentLayerCount() * recPerLayer
+                        + (long) config.numberOfLayers() * hcPerLayer;
+        if (hp.hasPle()) {
+            int embDim = hp.pleEmbeddingDim();
+            total +=
+                    fragmentWeight(embDim, hcDim, maxInput) + fragmentWeight(embDim, dim, maxInput);
+        }
+        return total;
+    }
+
+    private static long fragmentWeight(int inputs, int outputs, int maxInput) {
+        return outputs % 128 == 0 && inputs % 32 == 0 && inputs <= maxInput
+                ? (long) inputs * outputs
+                : 0L;
     }
 }

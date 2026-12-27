@@ -285,6 +285,40 @@ public abstract class State {
         }
     }
 
+    private static final ThreadLocal<int[]> KV_LAYER_RANGE_FOR_CONSTRUCTION = new ThreadLocal<>();
+
+    /**
+     * Builds a state whose per-layer KV arrays are allocated only for trunk layers in {@code
+     * [firstLayer, endLayer)}, restoring any previous range after. Used by pipeline stages so each
+     * GPU only holds its own layers' KV storage at long contexts.
+     */
+    public static <T> T withKeyValueLayerRange(
+            int firstLayer, int endLayer, java.util.function.Supplier<T> build) {
+        int[] previous = KV_LAYER_RANGE_FOR_CONSTRUCTION.get();
+        KV_LAYER_RANGE_FOR_CONSTRUCTION.set(new int[] {firstLayer, endLayer});
+        try {
+            return build.get();
+        } finally {
+            if (previous == null) {
+                KV_LAYER_RANGE_FOR_CONSTRUCTION.remove();
+            } else {
+                KV_LAYER_RANGE_FOR_CONSTRUCTION.set(previous);
+            }
+        }
+    }
+
+    /** First trunk layer whose KV storage this state should allocate, or {@code 0} for all. */
+    protected static int keyValueLayerRangeStart() {
+        int[] range = KV_LAYER_RANGE_FOR_CONSTRUCTION.get();
+        return range != null ? range[0] : 0;
+    }
+
+    /** Exclusive end trunk layer whose KV storage this state should allocate. */
+    protected static int keyValueLayerRangeEnd(int allLayers) {
+        int[] range = KV_LAYER_RANGE_FOR_CONSTRUCTION.get();
+        return range != null ? Math.min(range[1], allLayers) : allLayers;
+    }
+
     protected State(Configuration config, int batchsize) {
         this(config, batchsize, null);
     }
@@ -584,7 +618,18 @@ public abstract class State {
      * writing only half of that condition.
      */
     public boolean usesFp16KeyValueCache() {
-        return workspace.wrapKeyCacheFP16 != null;
+        return workspace.wrapKeyCacheFP16 != null || workspace.wrapKeyCacheFP16PerLayer != null;
+    }
+
+    /** Whether this state's key/value cache is held in Q8_0 block quantization. */
+    public boolean usesQ8_0KeyValueCache() {
+        return workspace.wrapKeyCacheQ8PerLayer != null;
+    }
+
+    /** Whether this state allocates one device array per KV layer rather than one flat array. */
+    public boolean usesPerLayerKeyValueCache() {
+        return workspace.wrapKeyCacheFP16PerLayer != null
+                || workspace.wrapKeyCacheQ8PerLayer != null;
     }
 
     /**

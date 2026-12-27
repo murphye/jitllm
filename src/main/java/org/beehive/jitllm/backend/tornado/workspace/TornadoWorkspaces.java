@@ -185,6 +185,57 @@ public final class TornadoWorkspaces {
     }
 
     /**
+     * Allocates per-KV-layer FP16 key/value arrays for KV layers in {@code [firstKvLayer,
+     * endKvLayer)}, leaving other stages' entries {@code null}.
+     */
+    public static void perLayerKeyValueFP16(
+            TornadoWorkspace workspace,
+            int totalKvLayers,
+            int firstKvLayer,
+            int endKvLayer,
+            int elementsPerLayer) {
+        HalfFloatArray[] k = new HalfFloatArray[totalKvLayers];
+        HalfFloatArray[] v = new HalfFloatArray[totalKvLayers];
+        for (int l = firstKvLayer; l < endKvLayer; l++) {
+            k[l] = new HalfFloatArray(elementsPerLayer);
+            v[l] = new HalfFloatArray(elementsPerLayer);
+        }
+        workspace.wrapKeyCacheFP16PerLayer = k;
+        workspace.wrapValueCacheFP16PerLayer = v;
+    }
+
+    /**
+     * Allocates per-KV-layer Q8_0 key/value byte arrays (34 bytes per 32 elements) for KV layers in
+     * {@code [firstKvLayer, endKvLayer)}, leaving other stages' entries {@code null}.
+     */
+    public static void perLayerKeyValueQ8_0(
+            TornadoWorkspace workspace,
+            int totalKvLayers,
+            int firstKvLayer,
+            int endKvLayer,
+            int bytesPerLayer) {
+        ByteArray[] k = new ByteArray[totalKvLayers];
+        ByteArray[] v = new ByteArray[totalKvLayers];
+        for (int l = firstKvLayer; l < endKvLayer; l++) {
+            k[l] = new ByteArray(bytesPerLayer);
+            v[l] = new ByteArray(bytesPerLayer);
+        }
+        workspace.wrapKeyCacheQ8PerLayer = k;
+        workspace.wrapValueCacheQ8PerLayer = v;
+    }
+
+    /**
+     * Maximum query rows tiled at once in {@code qwen4exp}'s batched indexer score scratch (keeps
+     * 1M-context score scratch at 64 MiB instead of 2.0 GiB and avoids int32 overflow).
+     */
+    public static final int QWEN4_INDEX_SCORE_TILE_ROWS = 64;
+
+    /** Element count of {@code wrapIndexScoresBatch} for a chunk width and block count. */
+    public static int qwen4IndexScoresElements(int batch, int blocks) {
+        return Math.toIntExact((long) Math.min(batch, QWEN4_INDEX_SCORE_TILE_ROWS) * blocks);
+    }
+
+    /**
      * The Q8-block activation the packed-integer projections read, four quants per int with one
      * scale and one sum of quants per block of 32, sized for the widest activation any of them
      * reads; the narrower ones use a prefix, so one set serves every projection of a layer.

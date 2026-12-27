@@ -17,7 +17,9 @@
  */
 package org.beehive.jitllm.runtime.memory;
 
+import java.util.Objects;
 import org.beehive.jitllm.api.Experimental;
+import org.beehive.jitllm.runtime.tensor.DataType;
 
 /**
  * How a model's key/value storage is provisioned, which a memory plan must know to size it.
@@ -38,19 +40,40 @@ import org.beehive.jitllm.api.Experimental;
  * @param sessions how many sessions may be open at once, at least 1
  * @param pooled whether the sessions share one pool reserved at load
  * @param blockSizeTokens tokens per storage block, at least 1
- * @param fp16 whether entries are stored in half precision rather than single
+ * @param representation entry storage representation ({@link DataType#F32}, {@link DataType#F16},
+ *     or {@link DataType#Q8_0})
  */
 @Experimental
-public record KeyValueReservation(int sessions, boolean pooled, int blockSizeTokens, boolean fp16) {
+public record KeyValueReservation(
+        int sessions, boolean pooled, int blockSizeTokens, DataType representation) {
 
     /** The block size every key/value store in the tree is laid out with. */
     public static final int BLOCK_SIZE_TOKENS = 16;
 
+    /** Q8_0 block width in elements (32 values with a 2-byte FP16 scale = 34 bytes). */
+    public static final int Q8_0_BLOCK_ELEMENTS = 32;
+
+    /** Q8_0 block size in bytes. */
+    public static final int Q8_0_BLOCK_BYTES = 34;
+
     public KeyValueReservation {
+        Objects.requireNonNull(representation, "representation");
         if (sessions < 1 || blockSizeTokens < 1) {
             throw new IllegalArgumentException(
                     "a key/value reservation needs at least one session and a positive block size");
         }
+        if (representation != DataType.F32
+                && representation != DataType.F16
+                && representation != DataType.Q8_0) {
+            throw new IllegalArgumentException(
+                    "key/value reservation representation must be F32, F16, or Q8_0: "
+                            + representation);
+        }
+    }
+
+    /** Compatibility constructor selecting FP16 or FP32 storage. */
+    public KeyValueReservation(int sessions, boolean pooled, int blockSizeTokens, boolean fp16) {
+        this(sessions, pooled, blockSizeTokens, fp16 ? DataType.F16 : DataType.F32);
     }
 
     /** One session with its own cache — the shape of a plan made without knowing the pool. */
@@ -58,9 +81,49 @@ public record KeyValueReservation(int sessions, boolean pooled, int blockSizeTok
         return new KeyValueReservation(1, false, BLOCK_SIZE_TOKENS, fp16);
     }
 
-    /** Bytes one stored key or value element occupies. */
+    /** One session with its own cache in the given representation. */
+    public static KeyValueReservation singlePrivate(DataType representation) {
+        return new KeyValueReservation(1, false, BLOCK_SIZE_TOKENS, representation);
+    }
+
+    /** Whether entries are stored in half precision. */
+    public boolean fp16() {
+        return representation == DataType.F16;
+    }
+
+    /** Whether entries are stored in Q8_0 block quantization. */
+    public boolean q8_0() {
+        return representation == DataType.Q8_0;
+    }
+
+    /** Bytes one stored key or value element occupies for uncompressed F16/F32 storage. */
     public int bytesPerElement() {
-        return fp16 ? 2 : 4;
+        return switch (representation) {
+            case F16 -> 2;
+            case Q8_0 -> 1;
+            default -> 4;
+        };
+    }
+
+    /**
+     * Exact bytes occupied by BOTH the key and value stores for {@code elementsPerArray} elements
+     * per array (accounting for Q8_0's 34 bytes per 32-element block).
+     */
+    public long keyAndValueBytes(long elementsPerArray) {
+        if (representation == DataType.Q8_0) {
+            long blocks = (elementsPerArray + Q8_0_BLOCK_ELEMENTS - 1) / Q8_0_BLOCK_ELEMENTS;
+            return blocks * Q8_0_BLOCK_BYTES * 2L;
+        }
+        return elementsPerArray * 2L * bytesPerElement();
+    }
+
+    /** Human-readable precision label for memory-plan descriptions. */
+    public String precisionLabel() {
+        return switch (representation) {
+            case F16 -> "FP16";
+            case Q8_0 -> "Q8_0";
+            default -> "FP32";
+        };
     }
 
     /**

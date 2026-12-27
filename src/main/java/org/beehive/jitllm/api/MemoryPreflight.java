@@ -70,7 +70,9 @@ final class MemoryPreflight {
         // declares 262,144.
         int own = config.contextLengthModel();
         ExecutionPolicy policy = options.executionPolicy();
-        int addressable = config.largestAddressablePrivateContext(block, policy.prefillBatchSize());
+        DataType kvRep = options.storageOptions().keyValueRepresentation();
+        int addressable =
+                config.largestAddressablePrivateContext(block, policy.prefillBatchSize(), kvRep);
         int ceiling = Math.min(own, addressable);
         var limit = ceiling < own ? ContextFit.Limit.ADDRESSING : ContextFit.Limit.MODEL;
         if (configuredBudgetBytes() > 0 && !fits(modelFile, ceiling, options, policy)) {
@@ -202,6 +204,7 @@ final class MemoryPreflight {
         // with lowering off still builds an independent legacy plan per open session.
         boolean sharedPlan = kv.pooled() && lowerable;
         SpeculativeMemoryFootprint speculative = speculativeFootprint(model, modelFile, policy);
+        long extraDeviceStateBytes = extraDeviceStateBytes(model, modelFile);
         return TornadoMemoryModel.predict(
                 weights,
                 config,
@@ -214,7 +217,18 @@ final class MemoryPreflight {
                         : java.util.Optional.empty(),
                 prepackScratchBytes(modelFile, model.architecture(), policy),
                 sharedPlan,
-                speculative);
+                speculative,
+                extraDeviceStateBytes);
+    }
+
+    /** Metadata-only family-specific persistent device state bytes (e.g. qwen4exp indexer). */
+    private static long extraDeviceStateBytes(ModelLoader.Description model, Path modelFile)
+            throws IOException {
+        var provider = TornadoPlanRegistry.provider(model.architecture());
+        if (provider.isEmpty()) {
+            return 0L;
+        }
+        return provider.get().extraDeviceStateBytes(model.configuration(), modelFile);
     }
 
     /** Metadata-only device memory footprint for an active speculative drafter, if any. */
@@ -252,7 +266,7 @@ final class MemoryPreflight {
                         options.storageOptions(),
                         lowerable),
                 KeyValueReservation.BLOCK_SIZE_TOKENS,
-                options.storageOptions().usesFp16KeyValueCache());
+                options.storageOptions().keyValueRepresentation());
     }
 
     /** What the family's batched prefill layers would allocate per session, if anything. */
@@ -265,21 +279,25 @@ final class MemoryPreflight {
                     ModelOptions options,
                     ExecutionPolicy policy)
                     throws IOException {
-        if (weightType == null || policy.prefillBatchSize() <= 1) {
+        if (policy.prefillBatchSize() <= 1) {
             return java.util.Optional.empty();
         }
         boolean uniformLayerProjections =
-                ModelLoader.allLayerProjectionsHaveType(modelFile, weightType);
-        return TornadoPlanRegistry.provider(model.architecture())
-                .flatMap(
-                        provider ->
-                                provider.batchPrefillWorkspace(
-                                        weightType,
-                                        uniformLayerProjections,
-                                        model.configuration(),
-                                        policy.prefillBatchSize(),
-                                        policy,
-                                        options.storageOptions().usesFp16KeyValueCache()));
+                weightType != null
+                        && ModelLoader.allLayerProjectionsHaveType(modelFile, weightType);
+        var provider = TornadoPlanRegistry.provider(model.architecture());
+        if (provider.isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        return provider.get()
+                .batchPrefillWorkspace(
+                        weightType,
+                        uniformLayerProjections,
+                        model.configuration(),
+                        modelFile,
+                        policy.prefillBatchSize(),
+                        policy,
+                        options.storageOptions().usesFp16KeyValueCache());
     }
 
     /**
@@ -349,9 +367,11 @@ final class MemoryPreflight {
             Configuration config = described.configuration();
             if (policy.prefillBatchSize() > 1) {
                 int block = KeyValueReservation.BLOCK_SIZE_TOKENS;
-                int singleLimit = config.largestAddressablePrivateContext(block, 1);
+                DataType kvRep = options.storageOptions().keyValueRepresentation();
+                int singleLimit = config.largestAddressablePrivateContext(block, 1, kvRep);
                 int batchLimit =
-                        config.largestAddressablePrivateContext(block, policy.prefillBatchSize());
+                        config.largestAddressablePrivateContext(
+                                block, policy.prefillBatchSize(), kvRep);
                 if (batchLimit < singleLimit && config.contextLength() > batchLimit) {
                     return false;
                 }

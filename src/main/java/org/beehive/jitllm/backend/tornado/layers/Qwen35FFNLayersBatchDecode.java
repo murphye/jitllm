@@ -176,7 +176,9 @@ public class Qwen35FFNLayersBatchDecode extends Qwen35FFNLayers {
                 layer.consumeFromDevice(source, frame.recurrent());
             }
         }
-        layer.consumeFromDevice(source, keyStore(), valueStore());
+        if (!perLayerKv()) {
+            layer.consumeFromDevice(source, keyStore(), valueStore());
+        }
         layer.consumeFromDevice(source, state.workspace.wrapBlockTable);
         layer.consumeFromDevice(
                 source, state.workspace.wrapConvState, state.workspace.wrapDeltaState);

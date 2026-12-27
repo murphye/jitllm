@@ -17,7 +17,9 @@
  */
 package org.beehive.jitllm.model.loader;
 
+import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 import java.util.Map;
 import org.beehive.jitllm.auxiliary.Pair;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
@@ -73,6 +75,144 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
     @Override
     protected boolean mapsWeightsReadOnly() {
         return true;
+    }
+
+    /**
+     * Reads {@code qwen4exp} hyperparameters directly from GGUF headers without loading weights,
+     * for preflight memory sizing.
+     */
+    public static Qwen4ExpHyperparameters readHyperparameters(Path modelFile, int layers)
+            throws IOException {
+        GGUF gguf = GGUF.loadGGUFMetadata(modelFile);
+        return readHyperparameters(gguf.getMetadata(), layers);
+    }
+
+    /**
+     * Total weight elements across all {@code qwen4exp} trunk, hyper-connection, and PLE
+     * projections in {@code modelFile} that materialize as {@code Q8_0} and satisfy {@code
+     * Qwen35BatchPrefillLayers}'s matrix-fragment resident-FP16 dispatch conditions ({@code outputs
+     * % 128 == 0}, {@code inputs % 32 == 0}, and input fits the FP16 activation staging).
+     * Metadata-only: never loads tensor bytes.
+     */
+    public static long residentQ8FragmentWeights(
+            Path modelFile, Qwen35Configuration config, Qwen4ExpHyperparameters hp)
+            throws IOException {
+        GGUF gguf = GGUF.loadGGUFMetadata(modelFile);
+        Map<String, GGUF.GGUFTensorInfo> infos = gguf.getTensorInfos();
+        int dim = config.dim();
+        int hcDim = hp.hcDim(dim);
+        int maxInput = Math.max(config.hiddenDim(), hcDim);
+        long total = 0L;
+        for (int l = 0; l < config.numberOfLayers(); l++) {
+            String blk = "blk." + l + ".";
+            if (config.isRecurrentLayer(l)) {
+                total +=
+                        q8FragmentElements(
+                                infos,
+                                dim,
+                                config.deltaNetConvDim(),
+                                maxInput,
+                                blk + "attn_qkv.weight",
+                                blk + "attn_qkv_gate.weight");
+                total +=
+                        q8FragmentElements(
+                                infos,
+                                dim,
+                                config.deltaNetValueDim(),
+                                maxInput,
+                                blk + "attn_gate.weight",
+                                blk + "attn_qkv_gate.weight");
+                total +=
+                        q8FragmentElements(
+                                infos,
+                                dim,
+                                config.numberOfValueHeads(),
+                                maxInput,
+                                blk + "ssm_alpha.weight",
+                                blk + "ssm_beta_alpha.weight");
+                total +=
+                        q8FragmentElements(
+                                infos,
+                                dim,
+                                config.numberOfValueHeads(),
+                                maxInput,
+                                blk + "ssm_beta.weight",
+                                blk + "ssm_beta_alpha.weight");
+                total +=
+                        q8FragmentElements(
+                                infos,
+                                config.deltaNetValueDim(),
+                                dim,
+                                maxInput,
+                                blk + "ssm_out.weight");
+            } else {
+                total +=
+                        q8FragmentElements(
+                                infos, dim, config.queryGateDim(), maxInput, blk + "attn_q.weight");
+                total +=
+                        q8FragmentElements(
+                                infos, dim, config.kvDim(), maxInput, blk + "attn_k.weight");
+                total +=
+                        q8FragmentElements(
+                                infos, dim, config.kvDim(), maxInput, blk + "attn_v.weight");
+                total +=
+                        q8FragmentElements(
+                                infos,
+                                config.attentionOutputInputDim(),
+                                dim,
+                                maxInput,
+                                blk + "attn_output.weight");
+            }
+            for (String kind : new String[] {"hc_attn_", "hc_ffn_"}) {
+                total +=
+                        q8FragmentElements(
+                                infos,
+                                hcDim,
+                                hp.hcLowRank(),
+                                maxInput,
+                                blk + kind + "down.weight",
+                                blk + kind + "down_inject.weight");
+                total +=
+                        q8FragmentElements(
+                                infos, hp.hcLowRank(), hcDim, maxInput, blk + kind + "up.weight");
+                total +=
+                        q8FragmentElements(
+                                infos,
+                                hcDim,
+                                hp.hcCount(),
+                                maxInput,
+                                blk + kind + "inject.weight",
+                                blk + kind + "down_inject.weight");
+            }
+            if (hp.hasPle() && l == hp.pleLayer()) {
+                int embDim = hp.pleEmbeddingDim();
+                total += q8FragmentElements(infos, embDim, hcDim, maxInput, blk + "ple_key.weight");
+                total += q8FragmentElements(infos, embDim, dim, maxInput, blk + "ple_value.weight");
+            }
+        }
+        return total;
+    }
+
+    private static long q8FragmentElements(
+            Map<String, GGUF.GGUFTensorInfo> infos,
+            int inputs,
+            int outputs,
+            int maxInput,
+            String... candidateNames) {
+        if (outputs % 128 != 0 || inputs % 32 != 0 || inputs > maxInput) {
+            return 0L;
+        }
+        for (String name : candidateNames) {
+            GGUF.GGUFTensorInfo info = infos.get(name);
+            if (info == null) {
+                continue;
+            }
+            if (info.ggmlType() == GGMLType.Q8_0) {
+                return (long) inputs * outputs;
+            }
+            return 0L;
+        }
+        return 0L;
     }
 
     @Override

@@ -363,9 +363,76 @@ public record Qwen35Configuration(
         return 1;
     }
 
+    @Override
+    public long keyValueElements(
+            org.beehive.jitllm.runtime.memory.KeyValueReservation reservation,
+            int prefillBatchSize) {
+        long flatElements =
+                org.beehive.jitllm.runtime.memory.KeyValueAddressing.privateElements(
+                        contextLength,
+                        keyValueLayerCount(),
+                        kvDim(),
+                        reservation.blockSizeTokens());
+        boolean perLayer =
+                reservation.representation() == org.beehive.jitllm.runtime.tensor.DataType.Q8_0
+                        || (reservation.representation()
+                                        == org.beehive.jitllm.runtime.tensor.DataType.F16
+                                && !reservation.pooled()
+                                && flatElements
+                                        > org.beehive.jitllm.runtime.memory.KeyValueAddressing
+                                                .MAX_ARRAY_ELEMENTS);
+        // Per-layer FP16 and Q8_0 caches allocate only trunk attention layers [0,
+        // numberOfLayers()),
+        // excluding NextN/MTP blocks; flat caches keep keyValueLayerCount().
+        int allocatedLayers = perLayer ? numberOfAttentionLayers() : keyValueLayerCount();
+        return reservation.elementsPerArray(contextLength, 1, 1) * (long) allocatedLayers * kvDim();
+    }
+
+    @Override
+    public int largestAddressablePrivateContext(
+            int blockSize, int prefillBatchSize, org.beehive.jitllm.runtime.tensor.DataType rep) {
+        if (rep == org.beehive.jitllm.runtime.tensor.DataType.F16) {
+            int kvLimit =
+                    org.beehive.jitllm.runtime.memory.KeyValueAddressing.largestPrivateContext(
+                            1, kvDim(), blockSize);
+            if (prefillBatchSize > 1) {
+                int scoreLimit =
+                        org.beehive.jitllm.runtime.memory.AttentionScoreAddressing.largestContext(
+                                prefillBatchSize * numberOfHeads());
+                // Dense attention allocates wrapAttnScoresBatch sized by denseAttentionContext().
+                // Sparse models (e.g. qwen4exp, denseAttentionLimit=2048) stay bounded by
+                // denseAttentionLimit <= scoreLimit, while dense qwen35 (e.g. Qwen3.8-27B at 24
+                // heads and batch 512) must respect the score-array limit.
+                if (denseAttentionLimit > scoreLimit) {
+                    kvLimit = Math.min(kvLimit, (scoreLimit / blockSize) * blockSize);
+                }
+            }
+            return kvLimit;
+        }
+        if (rep == org.beehive.jitllm.runtime.tensor.DataType.Q8_0) {
+            if (kvDim() <= 0 || kvDim() % 32 != 0) {
+                return 0;
+            }
+            long bytesPerPos = (kvDim() / 32L) * 34L;
+            long maxBlocks =
+                    org.beehive.jitllm.runtime.memory.KeyValueAddressing.MAX_ARRAY_ELEMENTS
+                            / (bytesPerPos * blockSize);
+            long positions = Math.min(Integer.MAX_VALUE, maxBlocks * blockSize);
+            return (int) positions;
+        }
+        return largestAddressablePrivateContext(blockSize, prefillBatchSize);
+    }
+
     /** The chunk-wide scratch {@code Qwen35State} allocates for batched prefill. */
     @Override
     public long additionalBatchWorkspaceBytes(int batchSize) {
+        return additionalBatchWorkspaceBytes(
+                batchSize, org.beehive.jitllm.runtime.tensor.DataType.F16);
+    }
+
+    @Override
+    public long additionalBatchWorkspaceBytes(
+            int batchSize, org.beehive.jitllm.runtime.tensor.DataType keyValueRepresentation) {
         if (batchSize <= 1) {
             return 0L;
         }
@@ -378,13 +445,18 @@ public record Qwen35Configuration(
                         + 2L * numberOfValueHeads() // decay and beta
                         + 2L * deltaNetKeyDim() // the split queries and keys
                         + deltaNetValueDim(); // the split values
-        // The attention scores of the batched FP16 key/value path, a span per (row, head) over
-        // the dense context rounded up to whole key tiles. Counted whether or not that path is
-        // built: the prediction has to hold for the widest state this width can allocate.
-        perRow += (long) numberOfHeads() * attentionScoreKeys(denseAttentionContext());
+        boolean fp16Kv = keyValueRepresentation == org.beehive.jitllm.runtime.tensor.DataType.F16;
+        if (fp16Kv) {
+            // The attention scores of the batched FP16 key/value path, a span per (row, head) over
+            // the dense context rounded up to whole key tiles. Omitted for Q8_0 KV, which streams
+            // online softmax without materializing the score matrix.
+            perRow += (long) numberOfHeads() * attentionScoreKeys(denseAttentionContext());
+        }
         long bytes = perRow * batchSize * Float.BYTES;
-        // The tensor-core attention's FP16 staging, per (16-query tile, head).
-        bytes += 2L * attentionStageHalves(batchSize, numberOfHeads());
+        if (fp16Kv) {
+            // The tensor-core attention's FP16 staging, per (16-query tile, head).
+            bytes += 2L * attentionStageHalves(batchSize, numberOfHeads());
+        }
         // The dequantize-then-GEMM scratch: one FP16 copy of the largest projection matrix that
         // can take the pair, at the widths that take that path. Counted at its widest, whatever
         // the weight types: a K-quant file grows it past gate/up.

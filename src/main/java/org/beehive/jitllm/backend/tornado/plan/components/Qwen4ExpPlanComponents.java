@@ -118,6 +118,19 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
                 }) {
             bytes += array == null ? 0 : array.getNumBytesOfSegment();
         }
+        for (TornadoNativeArray[] perLayer :
+                new TornadoNativeArray[][] {
+                    ws.wrapKeyCacheFP16PerLayer,
+                    ws.wrapValueCacheFP16PerLayer,
+                    ws.wrapKeyCacheQ8PerLayer,
+                    ws.wrapValueCacheQ8PerLayer
+                }) {
+            if (perLayer != null) {
+                for (TornadoNativeArray array : perLayer) {
+                    bytes += array == null ? 0 : array.getNumBytesOfSegment();
+                }
+            }
+        }
         if (ws.batchStartPosHolder != null) {
             Qwen35ExpertWeights<TornadoTensor> experts = weights.experts();
             long largest = 0;

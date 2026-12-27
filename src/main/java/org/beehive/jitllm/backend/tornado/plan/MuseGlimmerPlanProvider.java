@@ -17,16 +17,20 @@
  */
 package org.beehive.jitllm.backend.tornado.plan;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.EnumSet;
 import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Extension;
 import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayersBatchPrefillLt;
 import org.beehive.jitllm.backend.tornado.layers.museglimmer.MuseGlimmerLayersBatchPrefillMMA;
 import org.beehive.jitllm.backend.tornado.lowering.TornadoSupportSets;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
+import org.beehive.jitllm.backend.tornado.memory.SpeculativeMemoryFootprint;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.museglimmer.MuseGlimmerPlanComponents;
 import org.beehive.jitllm.inference.state.MuseGlimmerState;
@@ -164,5 +168,12 @@ public final class MuseGlimmerPlanProvider implements TornadoPlanProvider {
     @Override
     public Optional<String> metalFp16KeyValueUnsupported(Combination c) {
         return Optional.empty();
+    }
+
+    @Override
+    public SpeculativeMemoryFootprint speculativeMemoryFootprint(
+            Configuration config, Path modelFile, ExecutionPolicy policy) throws IOException {
+        return MuseGlimmerDFlash2Extension.memoryFootprint(
+                (MuseGlimmerConfiguration) config, modelFile, policy);
     }
 }

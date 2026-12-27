@@ -48,6 +48,23 @@ public final class MuseGlimmerForward {
             MuseGlimmerState s,
             int token,
             int position) {
+        return forwardCapturingLayers(config, weights, s, token, position, null, null, 0);
+    }
+
+    /**
+     * Same as {@link #forward}, optionally capturing the residual stream {@code x} entering each
+     * layer listed in {@code targetLayers} into {@code capturedOut} starting at {@code
+     * capturedOffset} (concatenated in {@code targetLayers} order).
+     */
+    public static FloatTensor forwardCapturingLayers(
+            MuseGlimmerConfiguration config,
+            MuseGlimmerStandardWeights weights,
+            MuseGlimmerState s,
+            int token,
+            int position,
+            int[] targetLayers,
+            float[] capturedOut,
+            int capturedOffset) {
         MuseGlimmerLayerWeights<FloatTensor> layers = weights.layers();
         int dim = config.dim();
         int qDim = config.queryDim();
@@ -61,6 +78,16 @@ public final class MuseGlimmerForward {
         CpuOperations.rmsNormUnweighted(s.x, s.x, 0, dim, eps);
 
         for (int l = 0; l < config.numberOfLayers(); l++) {
+            if (targetLayers != null && capturedOut != null) {
+                for (int slot = 0; slot < targetLayers.length; slot++) {
+                    if (targetLayers[slot] == l) {
+                        int dst = capturedOffset + slot * dim;
+                        for (int j = 0; j < dim; j++) {
+                            capturedOut[dst + j] = s.x.getFloat(j);
+                        }
+                    }
+                }
+            }
             CpuOperations.rmsNorm(s.xb, s.x, weights.rms_att_weight[l], 0, dim, eps);
             CpuOperations.matVec(weights.wq[l], s.xb, s.q, qDim, dim);
             CpuOperations.matVec(weights.wk[l], s.xb, s.k, kvDim, dim);

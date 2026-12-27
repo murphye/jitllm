@@ -17,7 +17,9 @@
  */
 package org.beehive.jitllm.backend.tornado.plan.components.museglimmer;
 
+import java.util.Optional;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.dflash.MuseGlimmerDFlash2Extension;
 import org.beehive.jitllm.backend.tornado.layers.AbstractLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.ActivationTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.BatchPrefillTransformerLayerTaskGraphs;
@@ -33,6 +35,8 @@ import org.beehive.jitllm.backend.tornado.plan.components.BatchPrefillDecodeForw
 import org.beehive.jitllm.backend.tornado.plan.components.activation.BatchPrefillActivation;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerType;
+import org.beehive.jitllm.backend.tornado.speculative.SpeculativePlanExtension;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.inference.state.MuseGlimmerState;
 import org.beehive.jitllm.inference.weights.tornado.MuseGlimmerTornadoWeights;
 import org.beehive.jitllm.model.Model;
@@ -109,5 +113,11 @@ public final class MuseGlimmerPlanComponents implements BatchPrefillDecodeForwar
         return TensorCoreSupport.isTensorCoreCapableBackend()
                 ? new MuseGlimmerLayersBatchPrefillMMA(state, weights, config, batchSize)
                 : new MuseGlimmerLayersBatchPrefill(state, weights, config, batchSize);
+    }
+
+    @Override
+    public Optional<SpeculativePlanExtension> prepareSpeculativeExtension(
+            Model model, int batchSize, TornadoWorkspace workspace) {
+        return MuseGlimmerDFlash2Extension.tryPrepare(state, model, batchSize, workspace);
     }
 }

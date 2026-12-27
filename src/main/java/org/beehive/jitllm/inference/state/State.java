@@ -663,6 +663,14 @@ public abstract class State {
         return new Object[0];
     }
 
+    /**
+     * Synchronizes any family-specific per-chunk control arrays on a pipeline stage state from the
+     * session chunk header ({@code [startPos, activeRows, slot]}). Overridden by families that
+     * derive per-stage chunk controls (such as sparse-attention dense-row counts) from the chunk
+     * header and the stage's own {@link #kvSlot}.
+     */
+    public void syncStageChunkControls(int[] chunk) {}
+
     // Abstract method - subclasses implement their specific allocation logic and sizes
     protected abstract StateFields createStateFields(Configuration config);
 

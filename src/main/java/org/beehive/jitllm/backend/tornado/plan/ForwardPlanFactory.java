@@ -120,6 +120,16 @@ public class ForwardPlanFactory {
     }
 
     /**
+     * Whether a pipeline stage covering {@code [firstLayer, endLayer)} reads host-staged per-chunk
+     * session buffers ({@link TornadoPlanProvider#stageNeedsBatchStaging}).
+     */
+    public static boolean stageNeedsBatchStaging(Model model, int firstLayer, int endLayer) {
+        return TornadoPlanRegistry.provider(model)
+                .map(p -> p.stageNeedsBatchStaging(model, firstLayer, endLayer))
+                .orElse(firstLayer == 0);
+    }
+
+    /**
      * The components that build one stage of {@code model} in {@code mode}, bound to the stage's
      * state, under the same admission as a whole-model plan.
      *

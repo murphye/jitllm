@@ -224,6 +224,29 @@ public final class TornadoWorkspaces {
         }
     }
 
+    /** Zeroes {@code qwen4exp}'s device-side PLE convolution history and sparse indexer state. */
+    public static void zeroQwen4RecurrentState(TornadoWorkspace workspace) {
+        if (workspace.wrapPleHistory != null) {
+            workspace.wrapPleHistory.init(0.f);
+        }
+        if (workspace.wrapIndexRing != null) {
+            workspace.wrapIndexRing.init(0.f);
+        }
+        if (workspace.wrapIndexBlockKeys != null) {
+            workspace.wrapIndexBlockKeys.init(0.f);
+        }
+    }
+
+    /** Updates {@code qwen4exp}'s per-chunk dense-row header for a pipeline stage. */
+    public static void setIndexDenseRows(
+            TornadoWorkspace workspace, int startPos, int denseRows, int kvSlot) {
+        if (workspace.wrapIndexDenseRows != null) {
+            workspace.wrapIndexDenseRows.set(0, startPos);
+            workspace.wrapIndexDenseRows.set(1, denseRows);
+            workspace.wrapIndexDenseRows.set(2, kvSlot);
+        }
+    }
+
     /** Sets the active batch size an MoE plan reads. */
     public static void activeBatchSize(TornadoWorkspace workspace, int size) {
         workspace.activeBatchSizeHolder.init(size);

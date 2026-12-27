@@ -26,7 +26,8 @@ import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
  */
 public class Qwen35MoeTornadoWeights extends Qwen35TornadoWeights {
 
-    private final Qwen35ExpertWeights<TornadoTensor> experts;
+    /** Per-layer routed and shared experts; public so {@code LayerWeightBytes} balances splits. */
+    public final Qwen35ExpertWeights<TornadoTensor> experts;
 
     public Qwen35MoeTornadoWeights(
             Qwen35TornadoWeights trunk, Qwen35ExpertWeights<TornadoTensor> experts) {

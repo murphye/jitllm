@@ -237,5 +237,33 @@ public final class Qwen4ExpState extends Qwen35MoeState {
     public void resetSequenceState() {
         super.resetSequenceState();
         Arrays.fill(pleConvState, 0f);
+        TornadoWorkspaces.zeroQwen4RecurrentState(workspace);
+    }
+
+    @Override
+    public Object[] recurrentDeviceBuffers() {
+        Object[] base = super.recurrentDeviceBuffers();
+        if (workspace.wrapPleHistory == null) {
+            return base;
+        }
+        java.util.List<Object> all = new java.util.ArrayList<>(java.util.Arrays.asList(base));
+        all.add(workspace.wrapPleHistory);
+        if (workspace.wrapIndexRing != null) {
+            all.add(workspace.wrapIndexRing);
+        }
+        if (workspace.wrapIndexBlockKeys != null) {
+            all.add(workspace.wrapIndexBlockKeys);
+        }
+        return all.toArray();
+    }
+
+    @Override
+    public void syncStageChunkControls(int[] chunk) {
+        if (chunk.length >= 2) {
+            int startPos = chunk[0];
+            int chunkSize = chunk[1];
+            int dense = Math.max(0, Math.min(chunkSize, hyperparameters.indexerTopK() - startPos));
+            TornadoWorkspaces.setIndexDenseRows(workspace, startPos, dense, kvSlot);
+        }
     }
 }

@@ -157,14 +157,21 @@ public class Qwen35FFNLayersBatchDecode extends Qwen35FFNLayers {
         Qwen35LayerFrame frame = feedForward == null ? null : feedForward.frame();
         if (frame != null) {
             // The frame's per-token inputs and buffers as the single-token family takes them,
-            // except its recurrent state, which prefill left behind like the delta-net's.
+            // except its recurrent state (left behind by prefill) and, on a later pipeline stage,
+            // its stage carrier (received from the stage before).
             List<Object> carried = Arrays.asList(frame.recurrent());
+            Object carrier = firstLayer > 0 ? frame.stageCarrier() : null;
             Object[] own =
                     Arrays.stream(frame.scratch())
-                            .filter(buffer -> carried.stream().noneMatch(c -> c == buffer))
+                            .filter(
+                                    buffer ->
+                                            buffer != carrier
+                                                    && carried.stream().noneMatch(c -> c == buffer))
                             .toArray();
             layer.transferToDevice(DataTransferMode.EVERY_EXECUTION, frame.perExecution());
-            layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, own);
+            if (own.length > 0) {
+                layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, own);
+            }
             if (!carried.isEmpty()) {
                 layer.consumeFromDevice(source, frame.recurrent());
             }

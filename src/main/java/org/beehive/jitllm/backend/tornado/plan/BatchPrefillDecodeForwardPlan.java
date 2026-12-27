@@ -250,12 +250,21 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
 
     /** The recurrent state the family keeps on the device, in the order the reset clears it. */
     private static FloatArray[] recurrentState(TornadoWorkspace workspace) {
-        List<FloatArray> buffers = new ArrayList<>(2);
+        List<FloatArray> buffers = new ArrayList<>(5);
         if (workspace.wrapConvState != null) {
             buffers.add(workspace.wrapConvState);
         }
         if (workspace.wrapDeltaState != null) {
             buffers.add(workspace.wrapDeltaState);
+        }
+        if (workspace.wrapPleHistory != null) {
+            buffers.add(workspace.wrapPleHistory);
+        }
+        if (workspace.wrapIndexRing != null) {
+            buffers.add(workspace.wrapIndexRing);
+        }
+        if (workspace.wrapIndexBlockKeys != null) {
+            buffers.add(workspace.wrapIndexBlockKeys);
         }
         return buffers.toArray(new FloatArray[0]);
     }

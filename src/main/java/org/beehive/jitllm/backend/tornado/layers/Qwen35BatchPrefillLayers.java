@@ -138,6 +138,11 @@ public class Qwen35BatchPrefillLayers
     private static final boolean TENSOR_CORES =
             Boolean.parseBoolean(System.getProperty("jitllm.qwen35.tensorCores", "true"));
 
+    /** Whether {@code -Djitllm.qwen35.tensorCores} allows FP16/tensor-core batched prefill. */
+    public static boolean tensorCoresEnabled() {
+        return TENSOR_CORES;
+    }
+
     private static final int MATVEC_LOCAL = 128;
     private static final int ELEMENTWISE_LOCAL = 128;
 

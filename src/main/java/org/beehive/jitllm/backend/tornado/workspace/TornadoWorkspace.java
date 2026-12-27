@@ -407,9 +407,15 @@ public final class TornadoWorkspace {
 
     /**
      * The tensor-core expert GEMMs' FP16 rows: the normed chunk for gate and up, then the SwiGLU
-     * rows for down. LFM2 on CUDA.
+     * rows for down. LFM2 on CUDA and matrix-fragment MoE on HIP.
      */
     public HalfFloatArray wrapMoeHalvesBatch;
+
+    /**
+     * Static dense tile table of expert 0 for matrix-fragment shared-expert GEMMs, shared across
+     * the primary and narrow prefill graph families.
+     */
+    public IntArray wrapMoeSharedTilesBatch;
 
     /** The sums of {@link #wrapMoeHalvesBatch}'s rows per 32 inputs. */
     public FloatArray wrapMoeBlockSums;

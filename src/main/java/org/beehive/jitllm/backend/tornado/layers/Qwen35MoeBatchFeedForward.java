@@ -17,9 +17,12 @@
  */
 package org.beehive.jitllm.backend.tornado.layers;
 
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentExpertKernels;
 import org.beehive.jitllm.backend.tornado.kernels.GroupedExpertSimdgroupKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Int8GemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Lfm2BatchKernels;
@@ -29,6 +32,7 @@ import org.beehive.jitllm.backend.tornado.scheduling.BatchPrefillGemmPolicy;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
 import org.beehive.jitllm.runtime.tensor.DataType;
@@ -39,6 +43,8 @@ import uk.ac.manchester.tornado.api.WorkerGrid;
 import uk.ac.manchester.tornado.api.WorkerGrid2D;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 
 // @formatter:off
 /**
@@ -87,7 +93,32 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
      * GroupedExpertSimdgroupKernels}), as {@code lfm2moe}'s do, and the shared expert on the dense
      * SIMD-group GEMMs, rather than on int8 tensor cores.
      */
-    private final boolean simdgroup = BatchPrefillGemmPolicy.simdgroup();
+    private final boolean simdgroup;
+
+    /**
+     * Whether the routed and shared experts run on portable 16x16x16 matrix fragments ({@link
+     * FragmentExpertKernels}), e.g. on AMD HIP RDNA 4 where {@code INT8_TENSOR_CORE_MMA} is absent.
+     */
+    private final boolean fragment;
+
+    /**
+     * Static 64-row tile table of expert 0 over the chunk, used to execute the shared expert's
+     * dense GEMMs through {@link FragmentExpertKernels} when {@link #fragment} is true.
+     */
+    private final IntArray sharedTiles;
+
+    /**
+     * Whether the current device and system properties allow matrix-fragment grouped MoE prefill:
+     * requires the same tensor-core/FP16-activation gate as {@code Qwen35BatchPrefillLayers} so
+     * {@code wrapNormedFP16Batch} is populated before the expert tasks run.
+     */
+    public static boolean fragmentExpertsEnabled() {
+        return Qwen35BatchPrefillLayers.tensorCoresEnabled()
+                && TensorCoreSupport.isTensorCoreCapableBackend()
+                && !BatchPrefillGemmPolicy.simdgroup()
+                && !TensorCoreSupport.isInt8MmaCapable()
+                && PrefillFragments.enabled();
+    }
 
     /**
      * @param experts the experts' shape
@@ -101,17 +132,66 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
             Qwen35ExpertWeights<TornadoTensor> tensors,
             int dim,
             int batchSize) {
+        this(
+                workspace,
+                experts,
+                tensors,
+                dim,
+                batchSize,
+                BatchPrefillGemmPolicy.simdgroup(),
+                workspace.wrapNormedFP16Batch != null && fragmentExpertsEnabled());
+    }
+
+    /** Package-private constructor for testing explicit dispatch modes without hardware probing. */
+    Qwen35MoeBatchFeedForward(
+            TornadoWorkspace workspace,
+            Qwen35Experts experts,
+            Qwen35ExpertWeights<TornadoTensor> tensors,
+            int dim,
+            int batchSize,
+            boolean simdgroup,
+            boolean fragment) {
         if (experts.count() > Qwen35MoeBatchKernels.GROUP_THREADS
                 || batchSize % Qwen35MoeBatchKernels.ROUTER_TILE != 0) {
             throw new UnsupportedOperationException(
                     "the batched expert path needs at most 1024 experts and a chunk width that is a"
                             + " multiple of 64");
         }
+        this.simdgroup = simdgroup;
+        this.fragment = !simdgroup && fragment;
         this.workspace = workspace;
         this.experts = experts;
         this.tensors = tensors;
         this.dim = dim;
         this.batchSize = batchSize;
+        if (this.fragment) {
+            if (workspace.wrapNormedFP16Batch == null) {
+                throw new IllegalStateException(
+                        "matrix-fragment expert GEMMs require wrapNormedFP16Batch");
+            }
+            int assignments = batchSize * experts.used();
+            requireHolds(
+                    "wrapMoeOutBatch",
+                    workspace.wrapMoeOutBatch,
+                    assignments * Math.max(dim, experts.hiddenDim()));
+            int neededHalves =
+                    Math.toIntExact(
+                            Math.max(
+                                    (long) assignments * experts.hiddenDim(),
+                                    (long) batchSize * Math.max(experts.sharedHiddenDim(), 32)));
+            if (workspace.wrapMoeHalvesBatch == null
+                    || workspace.wrapMoeHalvesBatch.getSize() < neededHalves) {
+                workspace.wrapMoeHalvesBatch = TornadoWorkspaces.halfFloats(neededHalves);
+            }
+            int neededTileInts = 1 + 3 * (batchSize / Qwen35MoeBatchKernels.TILE_ROWS);
+            if (workspace.wrapMoeSharedTilesBatch == null
+                    || workspace.wrapMoeSharedTilesBatch.getSize() < neededTileInts) {
+                workspace.wrapMoeSharedTilesBatch = denseTiles(batchSize);
+            }
+            this.sharedTiles = workspace.wrapMoeSharedTilesBatch;
+        } else {
+            this.sharedTiles = null;
+        }
         int sms = Qwen35BatchPrefillLayers.smCount();
         this.routerSplits = routerSplits(experts, dim, batchSize, sms);
         this.sharedSplits = sharedSplits(experts, dim, batchSize, sms);
@@ -310,6 +390,10 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
             appendSimdgroupExperts(layer, context, layerIndex);
             return;
         }
+        if (fragment) {
+            appendFragmentExperts(layer, context, layerIndex, sharedHere);
+            return;
+        }
         var ws = workspace;
         int hidden = experts.hiddenDim();
         int shared = experts.sharedHiddenDim();
@@ -394,6 +478,229 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 ws.batchStartPosHolder,
                 dim,
                 experts.used());
+    }
+
+    /**
+     * {@link #appendExperts} on portable 16x16x16 matrix fragments ({@link FragmentExpertKernels}):
+     * routed gate/up read {@code wrapNormedFP16Batch} (independently typed, supporting mixed
+     * gate/up quantizations such as Q4_K + Q6_K), SwiGLU converts active assignments into {@code
+     * wrapMoeHalvesBatch} for down, and the shared expert reuses the same fragment kernels over
+     * {@link #sharedTiles}.
+     */
+    private void appendFragmentExperts(
+            TaskGraph layer, KernelContext context, int layerIndex, boolean sharedHere) {
+        var ws = workspace;
+        int hidden = experts.hiddenDim();
+        int shared = experts.sharedHiddenDim();
+        int assignments = batchSize * experts.used();
+        layer.task(
+                "moe_group",
+                Qwen35MoeBatchKernels::groupByExpert,
+                context,
+                ws.wrapMoeIdsBatch,
+                ws.batchStartPosHolder,
+                ws.wrapMoeSortedToken,
+                ws.wrapMoePosition,
+                ws.wrapMoeTiles,
+                experts.count(),
+                experts.used(),
+                batchSize);
+        appendFragmentGemm(
+                layer,
+                context,
+                "moe_gate",
+                tensors.gateExperts()[layerIndex],
+                ws.wrapNormedFP16Batch,
+                ws.wrapMoeHiddenBatch,
+                ws.wrapMoeTiles,
+                1,
+                dim,
+                hidden);
+        appendFragmentGemm(
+                layer,
+                context,
+                "moe_up",
+                tensors.upExperts()[layerIndex],
+                ws.wrapNormedFP16Batch,
+                ws.wrapMoeOutBatch,
+                ws.wrapMoeTiles,
+                1,
+                dim,
+                hidden);
+        layer.task(
+                "moe_swiglu",
+                FragmentExpertKernels::siluMultiplyToFP16,
+                context,
+                ws.batchStartPosHolder,
+                ws.wrapMoeHiddenBatch,
+                ws.wrapMoeOutBatch,
+                ws.wrapMoeHalvesBatch,
+                hidden,
+                experts.used(),
+                assignments * hidden);
+        appendFragmentGemm(
+                layer,
+                context,
+                "moe_down",
+                tensors.downExperts()[layerIndex],
+                ws.wrapMoeHalvesBatch,
+                ws.wrapMoeOutBatch,
+                ws.wrapMoeTiles,
+                0,
+                hidden,
+                dim);
+        if (sharedHere) {
+            appendFragmentGemm(
+                    layer,
+                    context,
+                    "moe_shared_gate",
+                    tensors.sharedGate()[layerIndex],
+                    ws.wrapNormedFP16Batch,
+                    ws.wrapMoeSharedGateUp,
+                    sharedTiles,
+                    0,
+                    dim,
+                    shared);
+            appendFragmentGemm(
+                    layer,
+                    context,
+                    "moe_shared_up",
+                    tensors.sharedUp()[layerIndex],
+                    ws.wrapNormedFP16Batch,
+                    ws.wrapMoeSharedHidden,
+                    sharedTiles,
+                    0,
+                    dim,
+                    shared);
+            layer.task(
+                    "moe_shared_swiglu",
+                    FragmentExpertKernels::siluMultiplyToFP16,
+                    context,
+                    ws.batchStartPosHolder,
+                    ws.wrapMoeSharedGateUp,
+                    ws.wrapMoeSharedHidden,
+                    ws.wrapMoeHalvesBatch,
+                    shared,
+                    1,
+                    batchSize * shared);
+            appendFragmentGemm(
+                    layer,
+                    context,
+                    "moe_shared_down",
+                    tensors.sharedDown()[layerIndex],
+                    ws.wrapMoeHalvesBatch,
+                    ws.wrapMoeSharedOut,
+                    sharedTiles,
+                    0,
+                    shared,
+                    dim);
+        }
+        layer.task(
+                "moe_combine",
+                Qwen35MoeBatchKernels::combine,
+                context,
+                ws.wrapMoeOutBatch,
+                ws.wrapMoePosition,
+                ws.wrapMoeWeightsBatch,
+                ws.wrapMoeSharedOut,
+                ws.wrapMoeSharedGateBatch,
+                ws.wrapXBatch,
+                ws.batchStartPosHolder,
+                dim,
+                experts.used());
+    }
+
+    private void appendFragmentGemm(
+            TaskGraph layer,
+            KernelContext context,
+            String name,
+            TornadoTensor w,
+            HalfFloatArray in16,
+            FloatArray out,
+            IntArray tiles,
+            int gather,
+            int n,
+            int d) {
+        if (!FragmentExpertKernels.fits(w.dataType(), n)) {
+            throw new UnsupportedOperationException(
+                    "fragment expert GEMM "
+                            + name
+                            + " of type "
+                            + w.dataType()
+                            + " does not support depth "
+                            + n);
+        }
+        layer.task(
+                name,
+                switch (w.dataType()) {
+                    case Q8_0 -> FragmentExpertKernels::groupedQ8;
+                    case Q4_0 -> FragmentExpertKernels::groupedQ4_0;
+                    case Q4_1 -> FragmentExpertKernels::groupedQ4_1;
+                    case IQ4_XS -> FragmentExpertKernels::groupedIQ4_XS;
+                    case Q4_K -> FragmentExpertKernels::groupedQ4_K;
+                    case Q5_K -> FragmentExpertKernels::groupedQ5_K;
+                    case Q6_K -> FragmentExpertKernels::groupedQ6_K;
+                    default -> throw unsupported(w, name);
+                },
+                context,
+                in16,
+                out,
+                bytes(w),
+                tiles,
+                workspace.wrapMoeSortedToken,
+                gather,
+                n,
+                d,
+                0);
+    }
+
+    private static IntArray denseTiles(int rows) {
+        int count = rows / Qwen35MoeBatchKernels.TILE_ROWS;
+        IntArray tiles = new IntArray(1 + 3 * count);
+        tiles.set(0, count);
+        for (int t = 0; t < count; t++) {
+            tiles.set(1 + 3 * t, 0);
+            tiles.set(2 + 3 * t, t * Qwen35MoeBatchKernels.TILE_ROWS);
+            tiles.set(3 + 3 * t, Qwen35MoeBatchKernels.TILE_ROWS);
+        }
+        return tiles;
+    }
+
+    private void addFragmentExpertGrids(
+            GridScheduler scheduler, String prefix, boolean sharedHere) {
+        int assignments = batchSize * experts.used();
+        int hidden = experts.hiddenDim();
+        int shared = experts.sharedHiddenDim();
+        int maxTiles = Qwen35MoeBatchKernels.maxTiles(assignments, experts.count());
+        int denseTileCount = batchSize / Qwen35MoeBatchKernels.TILE_ROWS;
+        scheduler.addWorkerGrid(
+                prefix + "moe_group",
+                WorkerGridFactory.genericWorker(
+                        Qwen35MoeBatchKernels.GROUP_THREADS, Qwen35MoeBatchKernels.GROUP_THREADS));
+        scheduler.addWorkerGrid(prefix + "moe_gate", fragmentWorker(maxTiles, hidden));
+        scheduler.addWorkerGrid(prefix + "moe_up", fragmentWorker(maxTiles, hidden));
+        scheduler.addWorkerGrid(
+                prefix + "moe_swiglu", WorkerGridFactory.genericWorker(assignments * hidden, 256));
+        scheduler.addWorkerGrid(prefix + "moe_down", fragmentWorker(maxTiles, dim));
+        if (sharedHere) {
+            scheduler.addWorkerGrid(
+                    prefix + "moe_shared_gate", fragmentWorker(denseTileCount, shared));
+            scheduler.addWorkerGrid(
+                    prefix + "moe_shared_up", fragmentWorker(denseTileCount, shared));
+            scheduler.addWorkerGrid(
+                    prefix + "moe_shared_swiglu",
+                    WorkerGridFactory.genericWorker(batchSize * shared, 256));
+            scheduler.addWorkerGrid(
+                    prefix + "moe_shared_down", fragmentWorker(denseTileCount, dim));
+        }
+        scheduler.addWorkerGrid(
+                prefix + "moe_combine", WorkerGridFactory.genericWorker(batchSize * dim, 256));
+    }
+
+    private static WorkerGrid fragmentWorker(int maxTiles, int d) {
+        int threads = FragmentExpertKernels.LOCAL;
+        return WorkerGridFactory.genericWorker(
+                FragmentExpertKernels.workgroups(maxTiles, d) * threads, threads);
     }
 
     // @formatter:off
@@ -774,25 +1081,30 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
     @Override
     public Object[] scratch() {
         var ws = workspace;
-        Object[] expertScratch = {
-            ws.wrapMoeLogitsBatch,
-            ws.wrapMoeIdsBatch,
-            ws.wrapMoeWeightsBatch,
-            ws.wrapMoeSharedGateBatch,
-            ws.wrapMoeSortedToken,
-            ws.wrapMoePosition,
-            ws.wrapMoeTiles,
-            ws.wrapMoeHiddenBatch,
-            ws.wrapMoeHiddenQ8,
-            ws.wrapMoeHiddenScales,
-            ws.wrapMoeOutBatch,
-            ws.wrapMoeSharedGateUp,
-            ws.wrapMoeSharedHidden,
-            ws.wrapMoeSharedQ8,
-            ws.wrapMoeSharedScales,
-            ws.wrapMoeSharedOut
-        };
-        return expertScratch;
+        List<Object> expertScratch =
+                new ArrayList<>(
+                        List.of(
+                                ws.wrapMoeLogitsBatch,
+                                ws.wrapMoeIdsBatch,
+                                ws.wrapMoeWeightsBatch,
+                                ws.wrapMoeSharedGateBatch,
+                                ws.wrapMoeSortedToken,
+                                ws.wrapMoePosition,
+                                ws.wrapMoeTiles,
+                                ws.wrapMoeHiddenBatch,
+                                ws.wrapMoeHiddenQ8,
+                                ws.wrapMoeHiddenScales,
+                                ws.wrapMoeOutBatch,
+                                ws.wrapMoeSharedGateUp,
+                                ws.wrapMoeSharedHidden,
+                                ws.wrapMoeSharedQ8,
+                                ws.wrapMoeSharedScales,
+                                ws.wrapMoeSharedOut));
+        if (fragment) {
+            expertScratch.add(ws.wrapMoeHalvesBatch);
+            expertScratch.add(sharedTiles);
+        }
+        return expertScratch.toArray();
     }
 
     /** Grids of one layer's feed-forward tasks, whose qualified names start with {@code prefix}. */
@@ -803,7 +1115,11 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
         }
         addRouterAndTopKGrids(scheduler, prefix);
         addSharedGateInputGrid(scheduler, prefix);
-        addExpertGrids(scheduler, prefix);
+        if (fragment) {
+            addFragmentExpertGrids(scheduler, prefix, true);
+        } else {
+            addExpertGrids(scheduler, prefix);
+        }
     }
 
     @Override
@@ -819,7 +1135,7 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
 
     @Override
     public boolean readsInt8Activation() {
-        return !simdgroup;
+        return !simdgroup && !fragment;
     }
 
     /** Grids of {@link #appendRouter} and {@link #appendTopK}. */
@@ -847,7 +1163,9 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
      */
     public void addExpertGrids(
             GridScheduler scheduler, String prefix, int layerIndex, boolean sharedHere) {
-        if (sharedHere) {
+        if (fragment) {
+            addFragmentExpertGrids(scheduler, prefix, sharedHere);
+        } else if (sharedHere) {
             addExpertGrids(scheduler, prefix);
         } else {
             addRoutedExpertGrids(scheduler, prefix);

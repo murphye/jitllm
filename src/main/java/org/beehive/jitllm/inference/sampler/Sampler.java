@@ -27,8 +27,6 @@ import java.util.random.RandomGeneratorFactory;
 import org.beehive.jitllm.Options;
 import org.beehive.jitllm.inference.Logits;
 import org.beehive.jitllm.model.Model;
-import org.beehive.jitllm.tensor.standard.FloatTensor;
-import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 
 /**
  * Generic interface for sampling tokens from probability distributions. Supports both FloatTensor
@@ -82,6 +80,18 @@ public interface Sampler {
      *     handles both tensor and array-based logits
      * @throws IllegalArgumentException if logits are of an unsupported type
      */
+    /**
+     * Plain temperature + optional nucleus (top-p) sampler exposing its parameters so lossless
+     * speculative verification can run exact rejection sampling against the same distribution.
+     */
+    record TemperatureTopPSampler(float temperature, float topP, long seed, Sampler delegate)
+            implements Sampler {
+        @Override
+        public int sampleToken(Logits logits) {
+            return delegate.sampleToken(logits);
+        }
+    }
+
     static Sampler selectSampler(int vocabularySize, float temperature, float topp, long rngSeed) {
         Sampler sampler;
         if (temperature == 0.0f) {
@@ -107,7 +117,7 @@ public interface Sampler {
             // 1. Applies temperature scaling to the logits
             // 2. Converts logits to probabilities using softmax
             // 3. Delegates the actual sampling to the appropriate inner sampler
-            sampler =
+            Sampler delegate =
                     logits -> {
                         // Temperature scaling, then softmax. Which implementation runs is the
                         // view's business: the host and device paths keep the code they had, so the
@@ -118,6 +128,7 @@ public interface Sampler {
                         scores.softmaxInPlace(0, scores.size());
                         return innerSampler.sampleToken(scores);
                     };
+            sampler = new TemperatureTopPSampler(temperature, topp, rngSeed, delegate);
         }
         return sampler;
     }

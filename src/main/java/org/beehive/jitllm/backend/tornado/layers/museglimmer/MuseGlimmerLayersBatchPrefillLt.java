@@ -35,6 +35,7 @@ import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.BlasLtPrefillOpti
 import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.NativePrefillSupport;
 import org.beehive.jitllm.backend.tornado.plan.UnifiedMemoryWeights;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
+import org.beehive.jitllm.backend.tornado.speculative.FeatureTapSink;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.tensor.WeightAmaxScanner;
 import org.beehive.jitllm.backend.tornado.workspace.HybridPagedKvCache;
@@ -101,6 +102,7 @@ public final class MuseGlimmerLayersBatchPrefillLt
     private final MuseGlimmerConfiguration config;
     private final KernelContext context;
     private final PrefillFamily family;
+    private final int batchSize;
     private final int paddedBatch;
     private final boolean fp8;
     private final int splits;
@@ -284,6 +286,7 @@ public final class MuseGlimmerLayersBatchPrefillLt
         this.state = state;
         this.weights = weights;
         this.config = config;
+        this.batchSize = batchSize;
         this.paddedBatch = (batchSize + 127) & ~127;
         this.fp8 = fp8Enabled();
         this.family = PrefillFamily.of(state);
@@ -466,7 +469,16 @@ public final class MuseGlimmerLayersBatchPrefillLt
         float rmsEps = config.rmsNormEps();
         float postEps = MuseGlimmerConfiguration.POST_NORM_EPS;
 
-        // 4. Layer entry: embedding norm (l == 0) + attention pre-RMSNorm -> row-scaled FP16/FP8.
+        // 4. Layer entry: embedding norm (l == 0) + attention pre-RMSNorm -> row-scaled FP16/FP8,
+        // plus optional speculative feature tap (after embedding norm on l == 0, before attn norm
+        // on l > 0).
+        FeatureTapSink tap =
+                ws.speculative != null ? ws.speculative.featureTap().orElse(null) : null;
+        boolean tapThisLayer = tap != null && tap.tapsLayer(l);
+        String prevTapGraph =
+                tapThisLayer && tap.previousTappedLayer(l) >= 0
+                        ? family.batchPrefillLayer(tap.previousTappedLayer(l))
+                        : null;
         if (l == 0) {
             if (fp8) {
                 graph.task(
@@ -493,7 +505,27 @@ public final class MuseGlimmerLayersBatchPrefillLt
                         dim,
                         rmsEps);
             }
+            if (tapThisLayer) {
+                tap.emitPrefillTap(
+                        graph,
+                        l,
+                        prevTapGraph,
+                        context,
+                        ws.wrapXBatch,
+                        ws.batchStartPosHolder,
+                        dim);
+            }
         } else {
+            if (tapThisLayer) {
+                tap.emitPrefillTap(
+                        graph,
+                        l,
+                        prevTapGraph,
+                        context,
+                        ws.wrapXBatch,
+                        ws.batchStartPosHolder,
+                        dim);
+            }
             if (fp8) {
                 graph.task(
                         "attn_rms",
@@ -995,9 +1027,18 @@ public final class MuseGlimmerLayersBatchPrefillLt
         WorkerGrid woDecGrid = decodeGrid(dim * qDim);
         WorkerGrid ffnDecGrid = decodeGrid(hidden * dim);
 
+        FeatureTapSink tap =
+                state.workspace.speculative != null
+                        ? state.workspace.speculative.featureTap().orElse(null)
+                        : null;
+
         for (int l = 0; l < config.numberOfLayers(); l++) {
-            String p = family.batchPrefillLayer(l) + ".";
+            String graphName = family.batchPrefillLayer(l);
+            String p = graphName + ".";
             scheduler.addWorkerGrid(p + "attn_rms", rowGrid);
+            if (tap != null && tap.tapsLayer(l)) {
+                tap.registerPrefillTapGrid(scheduler, graphName, l, batchSize, dim);
+            }
             scheduler.addWorkerGrid(p + "qDecode", qDecGrid);
             scheduler.addWorkerGrid(p + "kDecode", kvDecGrid);
             scheduler.addWorkerGrid(p + "vDecode", kvDecGrid);

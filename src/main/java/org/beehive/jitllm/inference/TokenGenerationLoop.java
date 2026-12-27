@@ -1063,6 +1063,31 @@ public final class TokenGenerationLoop {
 
         int batchSize = state.executionPolicy().prefillBatchSize();
         boolean batched = batchSize > 1;
+        if (batched
+                && tornadoVMPlan
+                        instanceof org.beehive.jitllm.backend.tornado.BatchPrefillDecodePlan bp) {
+            var speculative = bp.speculativeDecoder();
+            if (speculative.isPresent()
+                    && speculative
+                            .get()
+                            .supportsSampler(
+                                    sampler, state.executionPolicy().samplingResidency())) {
+                java.util.function.Consumer<String> echoSink = echo ? System.err::print : null;
+                return speculative
+                        .get()
+                        .generate(
+                                model,
+                                state,
+                                cursor,
+                                startPosition,
+                                promptTokens,
+                                stopTokens,
+                                maxTokens,
+                                sampler,
+                                echoSink,
+                                onTokenGenerated);
+            }
+        }
         List<Integer> generatedTokens = new ArrayList<>();
 
         PromptIngestion ingestion = PromptIngestion.of(cursor.seed(), promptTokens, startPosition);

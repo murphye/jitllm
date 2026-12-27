@@ -17,6 +17,9 @@
  */
 package org.beehive.jitllm.backend.tornado;
 
+import java.util.Optional;
+import org.beehive.jitllm.inference.speculative.SpeculativeDecoder;
+
 /**
  * A plan that prefills a prompt in chunks of several tokens and then decodes one token at a time:
  * {@link TornadoVMMasterPlanBatchPrefillDecode} on one device, or a plan split across several.
@@ -86,5 +89,13 @@ public interface BatchPrefillDecodePlan extends TornadoVMMasterPlan {
             stageChunk.accept(c);
             tornadoVMForwardBatchPrefill();
         }
+    }
+
+    /**
+     * Optional speculative decoder attached to this batched plan, or empty when speculative
+     * decoding is not active.
+     */
+    default Optional<SpeculativeDecoder> speculativeDecoder() {
+        return Optional.empty();
     }
 }

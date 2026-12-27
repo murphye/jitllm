@@ -48,7 +48,7 @@ import uk.ac.manchester.tornado.api.types.arrays.IntArray;
  * honest cost of the naive walk. The tiled kernels could hoist the lookup per tile — that is held
  * in reserve for if the measurement asks for it, not added ahead of it.
  */
-final class KvBlockAddress {
+public final class KvBlockAddress {
 
     private KvBlockAddress() {}
 
@@ -65,7 +65,7 @@ final class KvBlockAddress {
     }
 
     /** {@code layer * (blockSize * kvDim)}, the layer's offset within a block. */
-    static int layerOffset(int layer, int kvDim, int blockCfg) {
+    public static int layerOffset(int layer, int kvDim, int blockCfg) {
         return layer * ((blockCfg & 0xFFFF) * kvDim);
     }
 
@@ -73,7 +73,7 @@ final class KvBlockAddress {
      * Element offset of position {@code pos} for the lease at {@code slot}, in the layer whose
      * offset within a block is {@code layerOff}.
      */
-    static int offset(
+    public static int offset(
             IntArray blockTable,
             int slot,
             int pos,

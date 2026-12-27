@@ -126,6 +126,12 @@ public final class TornadoWorkspace {
      */
     public HybridPagedKvCache hybridKv;
 
+    /**
+     * Optional speculative decoding workspace attached by a {@code SpeculativePlanExtension};
+     * {@code null} when speculative decoding is disabled.
+     */
+    public org.beehive.jitllm.backend.tornado.speculative.SpeculativeWorkspace speculative;
+
     // @formatter:off
     /**
      * The normalized activation, quantized per block of 32 for the packed-integer projections: four

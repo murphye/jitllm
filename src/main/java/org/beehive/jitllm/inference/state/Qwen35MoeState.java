@@ -119,7 +119,9 @@ public class Qwen35MoeState extends Qwen35State {
         workspace.wrapMoeHiddenBatch = TornadoWorkspaces.floats(assignments * hidden);
         workspace.wrapMoeHiddenQ8 = TornadoWorkspaces.bytes(assignments * hidden);
         workspace.wrapMoeHiddenScales = TornadoWorkspaces.floats(assignments * hidden / 32);
-        workspace.wrapMoeOutBatch = TornadoWorkspaces.floats(assignments * config.dim());
+        // Wide enough for both routed down output (dim) and fragment routed up output (hidden).
+        workspace.wrapMoeOutBatch =
+                TornadoWorkspaces.floats(assignments * Math.max(config.dim(), hidden));
         int sharedPartials =
                 Qwen35MoeBatchFeedForward.sharedPartialsElements(
                         experts, config.dim(), batch, batch * shared);

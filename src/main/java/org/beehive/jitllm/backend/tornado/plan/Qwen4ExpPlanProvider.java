@@ -21,6 +21,7 @@ import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.layers.Qwen35MoeBatchFeedForward;
 import org.beehive.jitllm.backend.tornado.plan.components.Qwen4ExpPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.scheduling.BatchPrefillGemmPolicy;
@@ -91,10 +92,13 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
 
     @Override
     public Optional<String> batchPrefillUnsupported(Combination c) {
-        if (!TensorCoreSupport.isInt8MmaCapable() && !BatchPrefillGemmPolicy.simdgroup()) {
+        if (!TensorCoreSupport.isInt8MmaCapable()
+                && !BatchPrefillGemmPolicy.simdgroup()
+                && !Qwen35MoeBatchFeedForward.fragmentExpertsEnabled()) {
             return Optional.of(
-                    "qwen4exp's batched feed-forward runs on int8 tensor-core GEMMs or Metal's"
-                            + " SIMD-group matrices, neither of which this device has");
+                    "qwen4exp's batched feed-forward runs on int8 tensor-core GEMMs, matrix"
+                            + " fragments, or Metal's SIMD-group matrices, none of which this"
+                            + " device has");
         }
         return Qwen35PlanProvider.batchPrefillOn(c);
     }

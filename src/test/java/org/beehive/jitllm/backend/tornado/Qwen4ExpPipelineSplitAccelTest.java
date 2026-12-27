@@ -91,7 +91,7 @@ public class Qwen4ExpPipelineSplitAccelTest {
     private static final int IDX_HEAD_DIM = 64;
     private static final int IDX_TOPK = 32;
     private static final int RATIO = 4;
-    private static final int CONTEXT = 384;
+    private static final int CONTEXT = 640;
     private static final int PREFILL_BATCH = 256;
 
     private final Map<String, String> previous = new HashMap<>();
@@ -106,6 +106,7 @@ public class Qwen4ExpPipelineSplitAccelTest {
                     "jitllm.prefillBatchSize",
                     "jitllm.fp16KvCache",
                     "jitllm.deviceSample",
+                    "jitllm.pipeline.hostOverlap",
                     DeviceSplit.DEVICES_PROPERTY,
                     DeviceSplit.TRANSPORT_PROPERTY
                 }) {
@@ -567,6 +568,44 @@ public class Qwen4ExpPipelineSplitAccelTest {
                     "[qwen4exp-split] batched-prefill+decode (%s) decode step %d rel=%.6f%n",
                     devices, s, rel);
             assertTrue("decode step " + s + " rel=" + rel, rel < 1e-3);
+        }
+    }
+
+    @Test
+    public void overlappedHostTransportMatchesSequentialAcrossThreeChunks() {
+        assumeTrue(
+                "overlapped host transport requires >= 2 distinct accelerator devices",
+                TornadoRuntimeProvider.getTornadoRuntime().getBackend(0).getNumDevices() >= 2);
+        Qwen4Exp model = buildSyntheticModel(404L);
+        assumeTrue(
+                "batched prefill unsupported on this device",
+                BatchPrefillSupport.unsupportedOnCurrentDevice(model).isEmpty());
+        // 576 tokens = 2 full 256-row chunks + 1 narrow 64-row tail chunk, exercising both
+        // primary->primary and primary->narrow handoffs concurrently across 2 distinct devices.
+        int[] prompt = new int[576];
+        for (int i = 0; i < prompt.length; i++) {
+            prompt[i] = (i * 23 + 11) % VOCAB;
+        }
+        int[] decodeTokens = {17, 43, 89, 127};
+
+        System.setProperty("jitllm.withPrefillDecode", "true");
+        System.setProperty("jitllm.prefillBatchSize", String.valueOf(PREFILL_BATCH));
+        String devices = "0:0,0:1";
+        System.setProperty(DeviceSplit.DEVICES_PROPERTY, devices);
+        System.setProperty(DeviceSplit.TRANSPORT_PROPERTY, "host");
+
+        System.setProperty("jitllm.pipeline.hostOverlap", "false");
+        float[][] sequentialLogits = runBatchedThenDecode(model, prompt, decodeTokens);
+
+        System.setProperty("jitllm.pipeline.hostOverlap", "true");
+        float[][] overlappedLogits = runBatchedThenDecode(model, prompt, decodeTokens);
+
+        for (int s = 0; s < decodeTokens.length; s++) {
+            double rel = relativeError(sequentialLogits[s], overlappedLogits[s]);
+            System.out.printf(
+                    "[qwen4exp-split] hostOverlap seq-vs-ovl (%s, 3 chunks) decode step %d rel=%.6f%n",
+                    devices, s, rel);
+            assertTrue("hostOverlap decode step " + s + " rel=" + rel, rel < 1e-3);
         }
     }
 

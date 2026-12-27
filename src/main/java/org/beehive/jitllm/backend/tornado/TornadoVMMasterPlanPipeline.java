@@ -762,58 +762,87 @@ public final class TornadoVMMasterPlanPipeline implements BatchPrefillDecodePlan
         if (!batched) {
             throw new IllegalStateException("this pipeline plan was built without batched prefill");
         }
+        if (chunks <= 0) {
+            return;
+        }
+        // Direct callers can invoke this method even when a later stage shares host-staged batch
+        // buffers (for example PLE on a later stage); serialize chunks whenever overlap is unsafe.
+        if (!overlapsPrefillChunks()) {
+            for (int c = 0; c < chunks; c++) {
+                stageChunk.accept(c);
+                int activeRows = state.workspace.batchStartPosHolder.get(1);
+                if (activeRows <= narrowPrefillRows) {
+                    tornadoVMForwardBatchPrefillNarrow();
+                } else {
+                    tornadoVMForwardBatchPrefill();
+                }
+            }
+            return;
+        }
         @SuppressWarnings("unchecked")
         java.util.concurrent.CompletableFuture<int[]>[] staged =
                 new java.util.concurrent.CompletableFuture[chunks];
         for (int c = 0; c < chunks; c++) {
             staged[c] = new java.util.concurrent.CompletableFuture<>();
         }
+        java.util.function.Consumer<Throwable> failStaged =
+                cause -> {
+                    Throwable err =
+                            cause != null
+                                    ? cause
+                                    : new IllegalStateException("overlapped prefill aborted");
+                    for (var future : staged) {
+                        future.completeExceptionally(err);
+                    }
+                };
         IntArray session = state.workspace.batchStartPosHolder;
         transport.executeChunks(
                 plans,
                 chunks,
                 (stage, c, plan) -> {
-                    int[] chunk;
-                    if (stage == 0) {
-                        try {
-                            stageChunk.accept(c);
-                        } catch (RuntimeException | Error e) {
-                            for (var future : staged) {
-                                future.completeExceptionally(e);
-                            }
-                            throw e;
-                        }
-                        chunk = new int[session.getSize()];
-                        for (int i = 0; i < chunk.length; i++) {
-                            chunk[i] = session.get(i);
-                        }
-                        staged[c].complete(chunk);
-                    } else {
-                        chunk = staged[c].join();
-                    }
-                    State stageState = stages[stage].state();
-                    stageControls(
-                            chunk, stageState.workspace.batchStartPosHolder, stageState.kvSlot);
-                    stageState.syncStageChunkControls(chunk);
                     try {
+                        int[] chunk;
+                        if (stage == 0) {
+                            stageChunk.accept(c);
+                            chunk = new int[session.getSize()];
+                            for (int i = 0; i < chunk.length; i++) {
+                                chunk[i] = session.get(i);
+                            }
+                            staged[c].complete(chunk);
+                        } else {
+                            try {
+                                chunk = staged[c].join();
+                            } catch (java.util.concurrent.CompletionException e) {
+                                Throwable cause = e.getCause();
+                                if (cause instanceof RuntimeException r) {
+                                    throw r;
+                                }
+                                if (cause instanceof Error err) {
+                                    throw err;
+                                }
+                                throw e;
+                            }
+                        }
+                        State stageState = stages[stage].state();
+                        stageControls(
+                                chunk, stageState.workspace.batchStartPosHolder, stageState.kvSlot);
+                        stageState.syncStageChunkControls(chunk);
                         // A chunk of up to the narrow family's rows takes it, as a single one does.
                         boolean narrow = chunk[1] <= narrowPrefillRows;
                         if (narrow) {
                             refreshNarrow(stage, plan);
                         }
-                        PipelineTransport.executeGraphs(
+                        transport.executeChunkGraphs(
+                                stage,
                                 plan,
                                 narrow ? narrowPrefillGraphs[stage] : prefillGraphs[stage],
                                 TornadoVMMasterPlan.CUDA_GRAPHS);
                     } catch (RuntimeException | Error e) {
-                        if (stage == 0) {
-                            for (var future : staged) {
-                                future.completeExceptionally(e);
-                            }
-                        }
+                        failStaged.accept(e);
                         throw e;
                     }
-                });
+                },
+                failStaged);
     }
 
     @Override

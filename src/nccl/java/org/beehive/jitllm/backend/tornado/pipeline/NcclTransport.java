@@ -116,13 +116,33 @@ public final class NcclTransport implements PipelineTransport {
 
     @Override
     public void executeChunks(TornadoExecutionPlan[] plans, int chunks, ChunkStep step) {
+        executeChunks(plans, chunks, step, null);
+    }
+
+    @Override
+    public void executeChunks(
+            TornadoExecutionPlan[] plans,
+            int chunks,
+            ChunkStep step,
+            java.util.function.Consumer<Throwable> onAbort) {
         // Each stage's thread walks the chunks on its own; a receive waits on the device for the
         // matching send, so stage s takes chunk c + 1 while stage s + 1 still runs chunk c.
         group(plans)
                 .execute(
                         (rank, plan) -> {
-                            for (int c = 0; c < chunks; c++) {
-                                step.run(rank, c, plan);
+                            try {
+                                for (int c = 0; c < chunks; c++) {
+                                    step.run(rank, c, plan);
+                                }
+                            } catch (Throwable t) {
+                                if (onAbort != null) {
+                                    try {
+                                        onAbort.accept(t);
+                                    } catch (Throwable ignored) {
+                                        // Preserve the originating rank failure.
+                                    }
+                                }
+                                throw t;
                             }
                             return null;
                         });

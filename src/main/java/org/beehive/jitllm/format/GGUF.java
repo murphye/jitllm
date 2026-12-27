@@ -81,18 +81,20 @@ public final class GGUF {
         }
 
         // One load parses the same file several times (the memory preflight, the model facts,
-        // the loader); the result is the same as long as the file is.
+        // the loader); the result is the same as long as the file (and any split shards) are.
         FileIdentity identity = FileIdentity.of(modelPath);
         Parsed last = lastParsed;
-        if (last != null && last.identity().equals(identity)) {
+        if (last != null && last.matches(modelPath)) {
             return last.gguf();
         }
 
         // Read and store the gguf metadata
         try {
             GGUF gguf = parse(fileChannel);
-            gguf.mergeSplitParts(modelPath);
-            lastParsed = new Parsed(identity, gguf);
+            List<ShardIdentity> identities = new ArrayList<>();
+            identities.add(new ShardIdentity(modelPath.getFileName().toString(), identity));
+            identities.addAll(gguf.mergeSplitParts(modelPath, true));
+            lastParsed = new Parsed(List.copyOf(identities), gguf);
             return gguf;
         } catch (Exception e) {
             // A file that was refused leaves no channel open behind it.
@@ -103,6 +105,35 @@ public final class GGUF {
             }
             throw new RuntimeException(
                     "Unexpected error while loading GGUF model from " + modelPath, e);
+        }
+    }
+
+    /**
+     * Reads GGUF metadata and tensor descriptors without retaining any open {@link FileChannel}.
+     * Reuses the parsed metadata cache when available; otherwise parses via temporary read-only
+     * channels that are closed before returning. Intended for preflight inspection and memory
+     * sizing, not tensor mapping.
+     */
+    public static GGUF readMetadataOnly(Path modelPath) throws IOException {
+        if (!Files.exists(modelPath)) {
+            throw new FileNotFoundException("Model file not found: " + modelPath);
+        }
+        Parsed full = lastParsed;
+        if (full != null && full.matches(modelPath)) {
+            return full.gguf();
+        }
+        Parsed cached = lastMetadataOnly;
+        if (cached != null && cached.matches(modelPath)) {
+            return cached.gguf();
+        }
+        FileIdentity identity = FileIdentity.of(modelPath);
+        try (FileChannel ch = FileChannel.open(modelPath, READ)) {
+            GGUF gguf = parse(ch);
+            List<ShardIdentity> identities = new ArrayList<>();
+            identities.add(new ShardIdentity(modelPath.getFileName().toString(), identity));
+            identities.addAll(gguf.mergeSplitParts(modelPath, false));
+            lastMetadataOnly = new Parsed(List.copyOf(identities), gguf);
+            return gguf;
         }
     }
 
@@ -154,10 +185,11 @@ public final class GGUF {
      * nothing downstream knows the model was split.
      */
     // @formatter:on
-    private void mergeSplitParts(Path firstPart) throws IOException {
+    private List<ShardIdentity> mergeSplitParts(Path firstPart, boolean retainChannels)
+            throws IOException {
         int count = intKey("split.count", 1);
         if (count <= 1) {
-            return;
+            return List.of();
         }
         int number = intKey("split.no", 0);
         String fileName = firstPart.getFileName().toString();
@@ -188,20 +220,33 @@ public final class GGUF {
 
         Map<String, GGUFTensorInfo> merged = new HashMap<>(tensorInfos);
         List<FileChannel> opened = new ArrayList<>();
+        List<ShardIdentity> shardIdentities = new ArrayList<>(count - 1);
         try {
             for (int part = 1; part < count; part++) {
-                Path path = directory.resolve(splitPartName(prefix, part, count));
+                String partName = splitPartName(prefix, part, count);
+                Path path = directory.resolve(partName);
                 if (!Files.exists(path)) {
                     throw new FileNotFoundException(
                             "Part " + (part + 1) + " of " + count + " not found: " + path);
                 }
-                // Opened as the first part is, read and write: a device load maps its tensors
-                // MapMode.PRIVATE, which Java allows only on such a channel. Nothing is ever
-                // written: a host load maps READ_ONLY, and a PRIVATE mapping is copy-on-write.
-                FileChannel channel = FileChannel.open(path, READ, WRITE);
-                CHANNEL_PATHS.put(channel, path);
-                opened.add(channel);
-                GGUF other = parse(channel);
+                shardIdentities.add(new ShardIdentity(partName, FileIdentity.of(path)));
+                GGUF other;
+                Shard shard;
+                if (retainChannels) {
+                    // Opened as the first part is, read and write: a device load maps its tensors
+                    // MapMode.PRIVATE, which Java allows only on such a channel. Nothing is ever
+                    // written: a host load maps READ_ONLY, and a PRIVATE mapping is copy-on-write.
+                    FileChannel channel = FileChannel.open(path, READ, WRITE);
+                    CHANNEL_PATHS.put(channel, path);
+                    opened.add(channel);
+                    other = parse(channel);
+                    shard = new Shard(path, channel, other.tensorDataOffset);
+                } else {
+                    try (FileChannel channel = FileChannel.open(path, READ)) {
+                        other = parse(channel);
+                    }
+                    shard = null;
+                }
                 if (other.intKey("split.no", -1) != part
                         || other.intKey("split.count", -1) != count) {
                     throw new IllegalArgumentException(
@@ -216,7 +261,6 @@ public final class GGUF {
                                     + other.metadata.get("split.count")
                                     + ")");
                 }
-                Shard shard = new Shard(path, channel, other.tensorDataOffset);
                 for (GGUFTensorInfo ti : other.tensorInfos.values()) {
                     if (merged.containsKey(ti.name())) {
                         throw new IllegalArgumentException(
@@ -258,6 +302,7 @@ public final class GGUF {
         }
         this.tensorInfos = merged;
         this.tensorCount = merged.size();
+        return shardIdentities;
     }
 
     private static String splitPartName(String prefix, int part, int count) {
@@ -836,7 +881,39 @@ public final class GGUF {
     /** The last file parsed: one entry, enough for the repeated parses of a single load. */
     private static volatile Parsed lastParsed;
 
-    private record Parsed(FileIdentity identity, GGUF gguf) {}
+    /** The last file parsed via {@link #readMetadataOnly(Path)} (without retaining channels). */
+    private static volatile Parsed lastMetadataOnly;
+
+    private record ShardIdentity(String fileName, FileIdentity identity) {}
+
+    private record Parsed(List<ShardIdentity> identities, GGUF gguf) {
+        boolean matches(Path firstPart) {
+            if (identities.isEmpty()) {
+                return false;
+            }
+            try {
+                if (!identities.get(0).identity().equals(FileIdentity.of(firstPart))) {
+                    return false;
+                }
+                if (identities.size() > 1) {
+                    Path directory = firstPart.toAbsolutePath().getParent();
+                    if (directory == null) {
+                        return false;
+                    }
+                    for (int i = 1; i < identities.size(); i++) {
+                        ShardIdentity expected = identities.get(i);
+                        Path sibling = directory.resolve(expected.fileName());
+                        if (!expected.identity().equals(FileIdentity.of(sibling))) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            } catch (IOException e) {
+                return false;
+            }
+        }
+    }
 
     /** A file as it is now: rewriting or replacing it changes the size, time or file key. */
     private record FileIdentity(Path path, Object fileKey, long size, FileTime lastModified) {

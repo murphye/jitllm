@@ -17,6 +17,7 @@
  */
 package org.beehive.jitllm.backend.tornado.plan.components;
 
+import java.util.Optional;
 import org.beehive.jitllm.backend.tornado.layers.AbstractLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35BatchFeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35FeedForward;
@@ -27,7 +28,9 @@ import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpFeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpFrame;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpLogitsLayer;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpPrefillStaging;
+import org.beehive.jitllm.backend.tornado.mtp.Qwen4ExpMtpExtension;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
+import org.beehive.jitllm.backend.tornado.speculative.SpeculativePlanExtension;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
@@ -213,5 +216,11 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
     @Override
     public FloatArray batchStageCarrier(State stageState) {
         return ((Qwen4ExpState) stageState).workspace.wrapHcResidualBatch;
+    }
+
+    @Override
+    public Optional<SpeculativePlanExtension> prepareSpeculativeExtension(
+            Model model, int batchSize, TornadoWorkspace workspace) {
+        return Qwen4ExpMtpExtension.tryPrepare(state, model, batchSize, workspace);
     }
 }

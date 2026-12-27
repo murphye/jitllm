@@ -102,21 +102,44 @@ public final class Qwen4ExpDeviceStaging {
         if (!hp.hasPle()) {
             return;
         }
+        gatherBatch(
+                state,
+                weights.ple,
+                hp,
+                tokens,
+                startPos,
+                chunkSize,
+                state.workspace.wrapPleEmbeddingBatch);
+    }
+
+    /**
+     * Gathers PLE n-gram embeddings for {@code count} consecutive tokens starting at {@code
+     * startPos} into {@code out} (width {@code count * hp.pleEmbeddingDim()}), using parallel
+     * uncached file reads on unified-memory devices so random rows of the large PLE table do not
+     * fault pages into memory.
+     */
+    public static void gatherBatch(
+            Qwen4ExpState state,
+            Qwen4ExpTornadoWeights.Ple ple,
+            Qwen4ExpHyperparameters hp,
+            int[] tokens,
+            int startPos,
+            int count,
+            FloatArray out) {
         int width = hp.pleEmbeddingDim();
-        MappedWeightFiles.Range file = uncachedFile(weights.ple, hp);
-        FloatArray out = state.workspace.wrapPleEmbeddingBatch;
+        MappedWeightFiles.Range file = uncachedFile(ple, hp);
         // Rows are independent: each reads the history, complete for the chunk by now, and writes
         // its own slice.
         Parallel.parallelFor(
                 0,
-                chunkSize,
+                count,
                 b -> {
                     int[] rows = new int[hp.pleHeads()];
                     Qwen4ExpNgrams.rows(hp, state.tokenHistory, tokens[b], startPos + b, rows);
                     if (file == null) {
-                        gather(weights.ple, hp, rows, out, b * width);
+                        gather(ple, hp, rows, out, b * width);
                     } else {
-                        gatherUncached(weights.ple, hp, file, rows, out, b * width);
+                        gatherUncached(ple, hp, file, rows, out, b * width);
                     }
                 });
     }

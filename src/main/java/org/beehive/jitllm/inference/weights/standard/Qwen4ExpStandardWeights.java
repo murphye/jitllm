@@ -66,6 +66,23 @@ public final class Qwen4ExpStandardWeights extends Qwen35MoeStandardWeights {
             FloatTensor conv1d,
             float tableScale) {}
 
+    /**
+     * Multi-token prediction (NextN) block weights ({@code blk.<trunk>.*}): embedding/hidden norms,
+     * stream-wise {@code eh_proj}, attention and FFN hyper-connections, head collapse mixer, and
+     * optional sparse indexer. Attention and MoE weights live at index {@code blockIndex} in the
+     * parent trunk/expert arrays.
+     */
+    public record Nextn(
+            int blockIndex,
+            FloatTensor enorm,
+            FloatTensor hnorm,
+            FloatTensor ehProj,
+            HyperConnection hcAttn,
+            HyperConnection hcFfn,
+            HyperConnection hcHead,
+            Indexer indexer,
+            int compressRatio) {}
+
     public final HyperConnection[] hcAttn;
     public final HyperConnection[] hcFfn;
 
@@ -77,6 +94,9 @@ public final class Qwen4ExpStandardWeights extends Qwen35MoeStandardWeights {
     /** Null when the file carries no PLE module. */
     public final Ple ple;
 
+    /** Optional NextN/MTP block weights ({@code blk.<trunk>.*}), or {@code null} when absent. */
+    public final Nextn nextn;
+
     public Qwen4ExpStandardWeights(
             Qwen35MoeStandardWeights trunk,
             HyperConnection[] hcAttn,
@@ -84,11 +104,23 @@ public final class Qwen4ExpStandardWeights extends Qwen35MoeStandardWeights {
             HyperConnection hcHead,
             Indexer[] indexer,
             Ple ple) {
+        this(trunk, hcAttn, hcFfn, hcHead, indexer, ple, null);
+    }
+
+    public Qwen4ExpStandardWeights(
+            Qwen35MoeStandardWeights trunk,
+            HyperConnection[] hcAttn,
+            HyperConnection[] hcFfn,
+            HyperConnection hcHead,
+            Indexer[] indexer,
+            Ple ple,
+            Nextn nextn) {
         super(trunk, trunk.experts());
         this.hcAttn = hcAttn;
         this.hcFfn = hcFfn;
         this.hcHead = hcHead;
         this.indexer = indexer;
         this.ple = ple;
+        this.nextn = nextn;
     }
 }

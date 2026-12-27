@@ -1085,7 +1085,8 @@ public final class TokenGenerationLoop {
                                 maxTokens,
                                 sampler,
                                 echoSink,
-                                onTokenGenerated);
+                                onTokenGenerated,
+                                promptChargedInFull);
             }
         }
         List<Integer> generatedTokens = new ArrayList<>();

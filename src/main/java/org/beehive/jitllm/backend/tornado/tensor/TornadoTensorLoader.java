@@ -43,6 +43,15 @@ public final class TornadoTensorLoader {
         return new FP32TornadoTensor(FloatArray.fromArray(values), Shape.of(values.length));
     }
 
+    /** A device tensor over a host float array preserving its logical GGUF {@link Shape}. */
+    public static FP32TornadoTensor fromFloats(float[] values, Shape shape) {
+        if (shape.elementCount() != values.length) {
+            throw new IllegalArgumentException(
+                    "Shape " + shape + " does not match float array length " + values.length);
+        }
+        return new FP32TornadoTensor(FloatArray.fromArray(values), shape);
+    }
+
     /**
      * Converts a BF16 tensor to an FP16 {@link FP16TornadoTensor} for TornadoVM/GPU execution.
      * TornadoVM has no native BF16 kernel support, so weights are widened to FP32 (a lossless,

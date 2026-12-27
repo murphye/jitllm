@@ -124,6 +124,61 @@ public final class Qwen4ExpForward {
         return state.logits;
     }
 
+    /**
+     * One step of the {@code qwen4exp} NextN/MTP draft head ({@code blk.<trunk>.*}): combines the
+     * {@code hc}-stream trunk residual {@code hiddenStreams} with the embedding of {@code
+     * nextToken} via per-stream {@code eh_proj([enorm(e) ; hnorm_s(h_s)])}, runs the full-attention
+     * + MoE hyper-connection block at {@code position} (updating {@code keyCache[block]} / {@code
+     * valueCache[block]}), collapses with {@code nextn.hc_head_*}, and projects via the shared
+     * {@code output.weight}. Does not disturb {@code state.hcResidual}, {@code state.x}, or trunk
+     * recurrent state; leaves the updated {@code hc}-stream MTP hidden state in {@code
+     * state.nextnHcResidual} for autoregressive multi-token chaining.
+     */
+    public static FloatTensor forwardNextn(
+            Qwen4Exp model,
+            Qwen4ExpState state,
+            FloatTensor hiddenStreams,
+            int nextToken,
+            int position) {
+        Qwen35Configuration config = (Qwen35Configuration) model.configuration();
+        Qwen4ExpHyperparameters hp = model.hyperparameters();
+        Qwen4ExpStandardWeights weights = (Qwen4ExpStandardWeights) model.weights();
+        Qwen4ExpStandardWeights.Nextn nextn = weights.nextn;
+        if (nextn == null) {
+            throw new UnsupportedOperationException(
+                    "this qwen4exp file carries no NextN/MTP block");
+        }
+        final int b = nextn.blockIndex();
+        final int dim = config.dim();
+        final int hc = hp.hcCount();
+        final float eps = config.rmsNormEps();
+
+        // e_norm = rmsNorm(embed(nextToken), enorm) in nextnConcat[0..dim)
+        CpuOperations.embeddingLookup(weights.tokenEmbeddingTable, nextToken, state.nextnX, dim);
+        CpuOperations.rmsNorm(state.nextnConcat, state.nextnX, nextn.enorm(), 0, dim, eps);
+        // h_norm = groupedRmsNorm(hiddenStreams, hnorm) in state.hcNormed[0..hc*dim)
+        groupedRmsNorm(state.hcNormed, hiddenStreams, nextn.hnorm(), hc, dim, eps);
+        // Per-stream eh_proj([e_norm ; h_norm[s]]) -> state.nextnHcResidual[s * dim ..]
+        for (int c = 0; c < hc; c++) {
+            state.hcNormed.copyTo(c * dim, state.nextnConcat, dim, dim);
+            CpuOperations.matVec(nextn.ehProj(), state.nextnConcat, state.nextnX, dim, 2 * dim);
+            state.nextnX.copyTo(0, state.nextnHcResidual, c * dim, dim);
+        }
+
+        hcMix(config, hp, nextn.hcAttn(), state.nextnHcResidual, state, true);
+        attentionBranch(config, hp, weights, state, b, position);
+        hcCombine(dim, hc, state.nextnHcResidual, state, state.xb2);
+
+        hcMix(config, hp, nextn.hcFfn(), state.nextnHcResidual, state, true);
+        Qwen35MoeForward.mixtureOfExperts(model.experts(), dim, weights, state, b);
+        hcCombine(dim, hc, state.nextnHcResidual, state, state.xb2);
+
+        hcMix(config, hp, nextn.hcHead(), state.nextnHcResidual, state, false);
+        CpuOperations.vocabProjection(
+                weights.output, state.xb, state.nextnLogits, config.vocabularySize(), dim);
+        return state.nextnLogits;
+    }
+
     // ---- hyper-connections ---------------------------------------------------------------------
 
     /**
@@ -136,13 +191,23 @@ public final class Qwen4ExpForward {
             HyperConnection w,
             Qwen4ExpState state,
             boolean inject) {
+        hcMix(config, hp, w, state.hcResidual, state, inject);
+    }
+
+    static void hcMix(
+            Qwen35Configuration config,
+            Qwen4ExpHyperparameters hp,
+            HyperConnection w,
+            FloatTensor residual,
+            Qwen4ExpState state,
+            boolean inject) {
         final int dim = config.dim();
         final int hc = hp.hcCount();
         final int hcDim = hc * dim;
         final int lowRank = hp.hcLowRank();
         final float invHc = 1f / hc;
 
-        groupedRmsNorm(state.hcNormed, state.hcResidual, w.norm(), hc, dim, config.rmsNormEps());
+        groupedRmsNorm(state.hcNormed, residual, w.norm(), hc, dim, config.rmsNormEps());
 
         CpuOperations.matVec(w.down(), state.hcNormed, state.hcLow, lowRank, hcDim);
         for (int i = 0; i < lowRank; i++) {
@@ -171,12 +236,16 @@ public final class Qwen4ExpForward {
      * Adds {@code out} into every stream, scaled by that stream's {@code 2 * sigmoid(inject/hc)}.
      */
     static void hcCombine(int dim, int hc, Qwen4ExpState state, FloatTensor out) {
+        hcCombine(dim, hc, state.hcResidual, state, out);
+    }
+
+    static void hcCombine(
+            int dim, int hc, FloatTensor residual, Qwen4ExpState state, FloatTensor out) {
         for (int c = 0; c < hc; c++) {
             float w = 2f * CpuOperations.logistic(state.hcInject.getFloat(c) / hc);
             int base = c * dim;
             for (int i = 0; i < dim; i++) {
-                state.hcResidual.setFloat(
-                        base + i, state.hcResidual.getFloat(base + i) + w * out.getFloat(i));
+                residual.setFloat(base + i, residual.getFloat(base + i) + w * out.getFloat(i));
             }
         }
     }
@@ -298,9 +367,24 @@ public final class Qwen4ExpForward {
         final float eps = config.rmsNormEps();
 
         // The indexer reads the same block input as q/k/v.
-        boolean sparse = hp.isSparseAttention(l) && weights.indexer[l] != null;
+        Indexer layerIndexer =
+                l < weights.indexer.length
+                        ? (hp.isSparseAttention(l) ? weights.indexer[l] : null)
+                        : (weights.nextn != null && l == weights.nextn.blockIndex()
+                                ? weights.nextn.indexer()
+                                : null);
+        int ratio =
+                l < weights.indexer.length
+                        ? hp.compressRatio(l)
+                        : (weights.nextn != null && l == weights.nextn.blockIndex()
+                                ? weights.nextn.compressRatio()
+                                : 0);
+        boolean sparse =
+                layerIndexer != null
+                        && ratio > 0
+                        && config.ropeDimensionCount() <= hp.indexerHeadDim();
         if (sparse) {
-            selectPositions(config, hp, weights, weights.indexer[l], state, l, position);
+            selectPositions(config, hp, weights, layerIndexer, state, l, ratio, position);
         }
 
         CpuOperations.matVec(weights.wq[l], state.xb, state.q, config.queryGateDim(), dim);
@@ -410,13 +494,14 @@ public final class Qwen4ExpForward {
             Indexer indexer,
             Qwen4ExpState state,
             int l,
+            int r,
             int position) {
         final int dim = config.dim();
         final int idxDim = hp.indexerHeadDim();
         final int idxHeads = hp.indexerHeads();
-        final int r = hp.compressRatio(l);
         final int rope = config.ropeDimensionCount();
         final float eps = config.rmsNormEps();
+        state.ensureIndexerStorage(l, r);
         final float[] raw = state.indexerKeys[l];
         final float[] pooledKeys = state.indexerBlockKeys[l];
 

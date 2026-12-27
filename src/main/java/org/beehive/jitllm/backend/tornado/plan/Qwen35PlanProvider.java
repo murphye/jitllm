@@ -127,6 +127,23 @@ public final class Qwen35PlanProvider implements TornadoPlanProvider {
     }
 
     @Override
+    public Optional<String> q8_0KeyValueUnsupported(Combination c) {
+        return q8_0KeyValueOn(c);
+    }
+
+    static Optional<String> q8_0KeyValueOn(Combination c) {
+        if (BackendId.CPU.equals(c.backend())) {
+            return Optional.of("Q8_0 key/value caches are implemented on GPU backends only");
+        }
+        if (BackendId.OPENCL.equals(c.backend())) {
+            return Optional.of(
+                    "Q8_0 key/value kernels use warp-shuffle reductions that OpenCL does not"
+                            + " reliably support");
+        }
+        return Optional.empty();
+    }
+
+    @Override
     public Optional<String> metalFp16KeyValueUnsupported(Combination c) {
         return Optional.empty();
     }

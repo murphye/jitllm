@@ -471,7 +471,10 @@ public final class OpenAIServer implements AutoCloseable {
         // session its own.
         int addressable =
                 addressableContextLength(
-                        described, options, modelOptions.executionPolicy().prefillBatchSize());
+                        described,
+                        options,
+                        modelOptions.executionPolicy().prefillBatchSize(),
+                        modelOptions.storageOptions().keyValueRepresentation());
         if (requested > 0) {
             int effective = Math.min(requested, own);
             if (effective > addressable) {
@@ -535,6 +538,19 @@ public final class OpenAIServer implements AutoCloseable {
 
     static int addressableContextLength(
             Configuration described, ServerOptions options, int prefillBatchSize) {
+        return addressableContextLength(
+                described,
+                options,
+                prefillBatchSize,
+                org.beehive.jitllm.runtime.policy.StorageOptions.fromSystemProperties()
+                        .keyValueRepresentation());
+    }
+
+    static int addressableContextLength(
+            Configuration described,
+            ServerOptions options,
+            int prefillBatchSize,
+            org.beehive.jitllm.runtime.tensor.DataType keyValueRepresentation) {
         int block = KeyValueReservation.BLOCK_SIZE_TOKENS;
         return options.continuousBatching()
                 ? KeyValueAddressing.largestPooledContext(
@@ -542,7 +558,8 @@ public final class OpenAIServer implements AutoCloseable {
                         described.keyValueAddressingWidth(),
                         block,
                         options.batchSlots())
-                : described.largestAddressablePrivateContext(block, prefillBatchSize);
+                : described.largestAddressablePrivateContext(
+                        block, prefillBatchSize, keyValueRepresentation);
     }
 
     /** {@code options} with its context length set to {@code contextLength}. */

@@ -272,8 +272,52 @@ public final class Fp16KeyValueSupport {
      */
     public static void require(
             Model model, ExecutionPolicy policy, StorageOptions storage, boolean gpu) {
-        if (!storage.usesFp16KeyValueCache() || !gpu) {
-            // FP32 is always available, and every CPU family has an FP16 host cache.
+        if (storage.usesQ8_0KeyValueCache()) {
+            if (!gpu) {
+                throw new IllegalArgumentException(
+                        DiagnosticCode.COMBINATION_UNSUPPORTED.message(
+                                "a Q8_0 key/value cache is not supported on CPU: host inference"
+                                        + " uses FP32/FP16 caches. Drop -D"
+                                        + StorageOptions.Q8_0_PROPERTY
+                                        + "=true to use the default cache."));
+            }
+            Combination combination = resolve(model, policy, gpu);
+            BatchPrefillSupport.require(model, policy, gpu);
+            TornadoPlanRegistry.provider(model.architectureId())
+                    .flatMap(p -> p.q8_0KeyValueUnsupported(combination))
+                    .ifPresent(
+                            reason -> {
+                                throw new IllegalArgumentException(
+                                        DiagnosticCode.COMBINATION_UNSUPPORTED.message(
+                                                "a Q8_0 key/value cache is not supported for "
+                                                        + combination
+                                                        + ": "
+                                                        + reason
+                                                        + ". Drop -D"
+                                                        + StorageOptions.Q8_0_PROPERTY
+                                                        + "=true to use the default FP16 cache."));
+                            });
+            int headSize = model.configuration().headSize();
+            int kvDim = model.configuration().kvDim();
+            if (headSize <= 0 || headSize % 32 != 0 || headSize > 256 || kvDim % 32 != 0) {
+                throw new IllegalArgumentException(
+                        DiagnosticCode.COMBINATION_UNSUPPORTED.message(
+                                "a Q8_0 key/value cache requires headSize in (0, 256] and a"
+                                        + " multiple of 32 (got headSize="
+                                        + headSize
+                                        + ", kvDim="
+                                        + kvDim
+                                        + "). Drop -D"
+                                        + StorageOptions.Q8_0_PROPERTY
+                                        + "=true to use the default FP16 cache."));
+            }
+            return;
+        }
+        if (!gpu) {
+            return;
+        }
+        if (!storage.usesFp16KeyValueCache()) {
+            // FP32 is always available.
             return;
         }
         Combination combination = resolve(model, policy, gpu);

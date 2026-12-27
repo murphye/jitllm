@@ -121,6 +121,23 @@ public final class TornadoWorkspace {
     // unless enabled.
 
     /**
+     * Per-KV-layer half-precision key/value caches used when a long context (e.g. 1M tokens on
+     * {@code qwen4exp}) exceeds flat {@code int}-indexed array capacity across all KV layers.
+     */
+    public HalfFloatArray[] wrapKeyCacheFP16PerLayer;
+
+    public HalfFloatArray[] wrapValueCacheFP16PerLayer;
+
+    /**
+     * Per-KV-layer Q8_0 block-quantized key/value caches (34 bytes per 32 elements) for families
+     * supporting {@code StorageOptions.q8_0()} ({@code qwen35}, {@code qwen35moe}, {@code
+     * qwen4exp}).
+     */
+    public ByteArray[] wrapKeyCacheQ8PerLayer;
+
+    public ByteArray[] wrapValueCacheQ8PerLayer;
+
+    /**
      * Optional split sliding-ring + per-layer global FP16 key/value cache for hybrid sliding-window
      * architectures; {@code null} for flat-cache families.
      */
@@ -495,6 +512,11 @@ public final class TornadoWorkspace {
     public IntArray wrapIndexTableBatch;
     public IntArray wrapIndexSelectedBatch;
     public IntArray wrapIndexDenseRows;
+
+    /** Stage layer range {@code [first, end)} covered by {@link #wrapIndexBlockKeys}. */
+    public int qwen4IndexFirstLayer;
+
+    public int qwen4IndexEndLayer;
 
     public FloatArray wrapHcResidualBatch;
     public FloatArray wrapHcNormedBatch;

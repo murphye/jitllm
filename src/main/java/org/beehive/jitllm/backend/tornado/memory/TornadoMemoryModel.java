@@ -131,7 +131,7 @@ public final class TornadoMemoryModel {
                 device,
                 configuredBudgetBytes,
                 KeyValueReservation.singlePrivate(
-                        StorageOptions.fromSystemProperties().usesFp16KeyValueCache()));
+                        StorageOptions.fromSystemProperties().keyValueRepresentation()));
     }
 
     /**
@@ -238,7 +238,8 @@ public final class TornadoMemoryModel {
                 prefill,
                 prepackScratchBytes,
                 sharedPlan,
-                SpeculativeMemoryFootprint.NONE);
+                SpeculativeMemoryFootprint.NONE,
+                0L);
     }
 
     /**
@@ -257,6 +258,37 @@ public final class TornadoMemoryModel {
             long prepackScratchBytes,
             boolean sharedPlan,
             SpeculativeMemoryFootprint speculative) {
+        return predict(
+                weights,
+                config,
+                policy,
+                device,
+                configuredBudgetBytes,
+                keyValue,
+                prefill,
+                prepackScratchBytes,
+                sharedPlan,
+                speculative,
+                0L);
+    }
+
+    /**
+     * Full memory-plan prediction including speculative drafter footprint and family-specific
+     * persistent device state (such as {@code qwen4exp}'s sparse-attention block index keys,
+     * open-block ring, and PLE history).
+     */
+    public static MemoryPlan predict(
+            WeightFootprint weights,
+            Configuration config,
+            ExecutionPolicy policy,
+            Device device,
+            long configuredBudgetBytes,
+            KeyValueReservation keyValue,
+            java.util.Optional<BatchPrefillWorkspace> prefill,
+            long prepackScratchBytes,
+            boolean sharedPlan,
+            SpeculativeMemoryFootprint speculative,
+            long extraDeviceStateBytes) {
         SpeculativeMemoryFootprint spec =
                 speculative != null ? speculative : SpeculativeMemoryFootprint.NONE;
         int layoutFamilies = layerGraphFamilies(policy, config.numberOfLayers());
@@ -279,7 +311,7 @@ public final class TornadoMemoryModel {
                             keyValue.sessions(),
                             false,
                             keyValue.blockSizeTokens(),
-                            keyValue.fp16());
+                            keyValue.representation());
         }
         // Lowered sessions over a shared pool share one compiled plan and device state; legacy
         // sessions each build an independent TornadoVMMasterPlan and State (measured in
@@ -326,17 +358,12 @@ public final class TornadoMemoryModel {
         // Block-rounded, and for a shared pool sized for every session plus its scratch block:
         // the pool is what the device holds, and it is reserved whether or not the sessions open.
         long kvElements = config.keyValueElements(effectiveKv, policy.prefillBatchSize());
-        // FP16 KV is a storage choice, so it must be read rather than assumed FP32 — assuming
-        // FP32 would over-predict a configured FP16 cache by exactly its own size.
-        int kvElementBytes = effectiveKv.bytesPerElement();
+        long kvPairBytes = effectiveKv.keyAndValueBytes(kvElements);
         // Private caches are distinct per-session arrays (logicalBytes scales with sessions,
         // multiplicity 1). A pooled store is one shared host allocation bound into planCopies
         // allocation domains, so logical storage is counted once with multiplicity planCopies
         // (1 for a lowered shared plan, sessions for unshared legacy plans).
-        long kvLogicalBytes =
-                effectiveKv.pooled()
-                        ? kvElements * 2L * kvElementBytes
-                        : kvElements * 2L * kvElementBytes * planCopies;
+        long kvLogicalBytes = effectiveKv.pooled() ? kvPairBytes : kvPairBytes * planCopies;
         int kvMultiplicity = effectiveKv.pooled() ? planCopies : 1;
         components.add(
                 new MemoryComponent(
@@ -369,6 +396,16 @@ public final class TornadoMemoryModel {
                             0L));
         }
 
+        if (extraDeviceStateBytes > 0) {
+            components.add(
+                    new MemoryComponent(
+                            "family device state (indexer, hyper-connections)",
+                            BufferClass.ACTIVATION_WORKSPACE,
+                            extraDeviceStateBytes * planCopies,
+                            1,
+                            0L));
+        }
+
         // ── the prepack scratch, for a plan that prepacks its projections ────
         // One per plan, because each plan appends its own prepacking graphs; the scratch and the
         // flag that makes a second prepack a no-op stay on the device with the plan.
@@ -389,7 +426,8 @@ public final class TornadoMemoryModel {
                             ? prefill.get().stagingBytes()
                             : batchStagingBytes(config, policy.prefillBatchSize())
                                     + config.additionalBatchWorkspaceBytes(
-                                            policy.prefillBatchSize());
+                                            policy.prefillBatchSize(),
+                                            effectiveKv.representation());
             components.add(
                     new MemoryComponent(
                             "batch staging",
@@ -531,7 +569,7 @@ public final class TornadoMemoryModel {
                         + "; context "
                         + config.contextLength()
                         + "; kv "
-                        + (effectiveKv.fp16() ? "FP16" : "FP32")
+                        + effectiveKv.precisionLabel()
                         + keyValueAssumption(effectiveKv, effectiveSharedPlan)
                         + (staging > 0 ? "; native prefill" : "")
                         + (hasSpeculative

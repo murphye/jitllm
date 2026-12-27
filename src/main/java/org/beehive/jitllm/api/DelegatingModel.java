@@ -288,7 +288,9 @@ final class DelegatingModel implements TextGenerationModel {
             boolean supportsSharedKvStorage,
             org.beehive.jitllm.runtime.policy.StorageOptions storageOptions,
             boolean lowerable) {
-        return supportsSharedKvStorage && (storageOptions.sharedKeyValuePool() || lowerable);
+        return supportsSharedKvStorage
+                && !storageOptions.usesQ8_0KeyValueCache()
+                && (storageOptions.sharedKeyValuePool() || lowerable);
     }
 
     /**
@@ -370,6 +372,10 @@ final class DelegatingModel implements TextGenerationModel {
         // Taken from the resolved storage options rather than assumed FP32: the accounting a
         // caller sees should describe the pool that was actually built, and an FP16 pool costs
         // half. It read Float.BYTES unconditionally with a comment admitting the gap.
+        if (storage.usesQ8_0KeyValueCache()) {
+            long blocks = (kvDim + 31L) / 32L;
+            return 2L * blocks * 34L * BLOCK_SIZE_TOKENS * config.keyValueLayerCount();
+        }
         long bytesPerValue = storage.usesFp16KeyValueCache() ? Short.BYTES : Float.BYTES;
         return 2L * kvDim * BLOCK_SIZE_TOKENS * config.numberOfLayers() * bytesPerValue;
     }

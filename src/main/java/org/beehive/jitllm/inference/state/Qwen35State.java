@@ -286,17 +286,25 @@ public class Qwen35State extends State {
         fields.q = ArrayFloatTensor.allocate(config.queryGateDim());
         fields.k = ArrayFloatTensor.allocate(kvDim);
         fields.v = ArrayFloatTensor.allocate(kvDim);
-        fields.att = ArrayFloatTensor.allocate(config.numberOfHeads(), config.contextLength());
+        int attContext =
+                deviceInPlay() && config.denseAttentionLimit() < config.contextLength()
+                        ? Math.min(config.contextLength(), config.denseAttentionContext() + 64)
+                        : config.contextLength();
+        fields.att = ArrayFloatTensor.allocate(config.numberOfHeads(), attContext);
         fields.logits = ArrayFloatTensor.allocate(config.vocabularySize());
 
         // One cache per block that actually attends; null elsewhere, indexed by absolute block.
+        // Skip host key/value arrays on device sessions: the accelerator allocates its own KV
+        // store, and allocating 20 GiB of unused host arrays at 1M context exhausts system RAM.
         int blocks = config.numberOfBlocks();
         fields.keyCache = new FloatTensor[blocks];
         fields.valueCache = new FloatTensor[blocks];
-        for (int l = 0; l < blocks; l++) {
-            if (!config.isRecurrentLayer(l)) {
-                fields.keyCache[l] = allocateKeyValue(config.contextLength(), kvDim);
-                fields.valueCache[l] = allocateKeyValue(config.contextLength(), kvDim);
+        if (!deviceInPlay()) {
+            for (int l = 0; l < blocks; l++) {
+                if (!config.isRecurrentLayer(l)) {
+                    fields.keyCache[l] = allocateKeyValue(config.contextLength(), kvDim);
+                    fields.valueCache[l] = allocateKeyValue(config.contextLength(), kvDim);
+                }
             }
         }
 
@@ -367,8 +375,11 @@ public class Qwen35State extends State {
         workspace.wrapAttnGate = TornadoWorkspaces.floats(queryDim);
         workspace.wrapK = TornadoWorkspaces.floats(kvDim);
         workspace.wrapV = TornadoWorkspaces.floats(kvDim);
-        workspace.wrapAtt =
-                TornadoWorkspaces.floats(config.numberOfHeads() * config.contextLength());
+        int attContext =
+                config.denseAttentionLimit() < config.contextLength()
+                        ? Math.min(config.contextLength(), config.denseAttentionContext() + 64)
+                        : config.contextLength();
+        workspace.wrapAtt = TornadoWorkspaces.floats(config.numberOfHeads() * attContext);
         // The split-KV scratch, in its own buffer rather than sharing wrapAtt: per head, nSplits
         // partial numerators of headSize, then nSplits maxima and nSplits sums. This family's
         // attention head is config.headSize() wide, which is not the delta-net value head the
@@ -408,9 +419,77 @@ public class Qwen35State extends State {
         allocateBatchWorkspace(config, kvDim);
 
         // Sized by the blocks that attend, not by the block count: see keyValueLayerIndex.
-        // This family has FP16 key/value kernels in all three execution modes, so it says yes and
-        // lets the storage options decide.
-        fillKvFields(fields, config, kvDim, config.keyValueLayerCount(), true);
+        // Supports Q8_0 per-layer KV, per-layer FP16 KV when flat arrays would overflow int32
+        // (e.g. 1M context on Qwen4-35B), and the standard flat FP16/FP32 paged cache.
+        int kvLayers = config.keyValueLayerCount();
+        int blocksPerSeq = (config.contextLength() + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+        boolean q8Kv = storageOptions().usesQ8_0KeyValueCache();
+        long flatElements =
+                org.beehive.jitllm.runtime.memory.KeyValueAddressing.privateElements(
+                        config.contextLength(), kvLayers, kvDim, KV_BLOCK_SIZE);
+        boolean perLayerFp16 =
+                storageOptions().usesFp16KeyValueCache()
+                        && kvLease == null
+                        && flatElements
+                                > org.beehive.jitllm.runtime.memory.KeyValueAddressing
+                                        .MAX_ARRAY_ELEMENTS;
+        if (q8Kv || perLayerFp16) {
+            int firstLayer = keyValueLayerRangeStart();
+            int endLayer = keyValueLayerRangeEnd(config.numberOfLayers());
+            int firstKv = kvLayers;
+            int endKv = 0;
+            for (int l = firstLayer; l < endLayer; l++) {
+                if (!config.isRecurrentLayer(l)) {
+                    int idx = config.keyValueLayerIndex(l);
+                    firstKv = Math.min(firstKv, idx);
+                    endKv = Math.max(endKv, idx + 1);
+                }
+            }
+            if (firstKv > endKv) {
+                firstKv = 0;
+                endKv = 0;
+            }
+            long elemsPerLayer = (long) blocksPerSeq * KV_BLOCK_SIZE * kvDim;
+            if (q8Kv) {
+                int headSize = config.headSize();
+                if (headSize <= 0 || headSize % 32 != 0 || headSize > 256 || kvDim % 32 != 0) {
+                    throw new IllegalArgumentException(
+                            "Q8_0 KV cache requires headSize in (0, 256] and a multiple of 32"
+                                    + " (got headSize="
+                                    + headSize
+                                    + ", kvDim="
+                                    + kvDim
+                                    + ")");
+                }
+                long bytesPerLayer = (elemsPerLayer / 32L) * 34L;
+                if (bytesPerLayer > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException(
+                            "Context length "
+                                    + config.contextLength()
+                                    + " exceeds per-layer Q8_0 KV array capacity ("
+                                    + bytesPerLayer
+                                    + " bytes)");
+                }
+                TornadoWorkspaces.perLayerKeyValueQ8_0(
+                        workspace, kvLayers, firstKv, endKv, (int) bytesPerLayer);
+            } else {
+                if (elemsPerLayer > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException(
+                            "Context length "
+                                    + config.contextLength()
+                                    + " exceeds per-layer FP16 KV array capacity ("
+                                    + elemsPerLayer
+                                    + " elements)");
+                }
+                TornadoWorkspaces.perLayerKeyValueFP16(
+                        workspace, kvLayers, firstKv, endKv, (int) elemsPerLayer);
+            }
+            fields.kvBlockCfg = KV_BLOCK_SIZE | (blocksPerSeq << 16);
+            fields.kvBlockStride = KV_BLOCK_SIZE * kvDim;
+            TornadoWorkspaces.identityBlockTable(workspace, blocksPerSeq);
+        } else {
+            fillKvFields(fields, config, kvDim, kvLayers, true);
+        }
     }
 
     // @formatter:off

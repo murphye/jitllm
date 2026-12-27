@@ -139,7 +139,8 @@ public class Qwen35SyntheticBatchPrefillParityAccelTest {
 
             // The reference: one token at a time on the host.
             Qwen35 hostModel = new Qwen35(config, null, both.host(), null);
-            Qwen35State hostState = new Qwen35State(config, -1);
+            Qwen35State hostState =
+                    Qwen35State.withDeviceArrays(false, () -> new Qwen35State(config, -1));
             List<FloatTensor> expected = new ArrayList<>();
             for (int position = 0; position < sequence.length; position++) {
                 FloatTensor logits =

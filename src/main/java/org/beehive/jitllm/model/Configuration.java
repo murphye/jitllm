@@ -131,6 +131,16 @@ public interface Configuration {
     }
 
     /**
+     * Representation-aware {@link #largestAddressablePrivateContext(int, int)}: families that
+     * switch to per-layer arrays for FP16 or Q8_0 caches can address far larger contexts than a
+     * flat monolithic FP32 array allows.
+     */
+    default int largestAddressablePrivateContext(
+            int blockSize, int prefillBatchSize, DataType keyValueRepresentation) {
+        return largestAddressablePrivateContext(blockSize, prefillBatchSize);
+    }
+
+    /**
      * Whether this family allocates the scalar {@code heads × contextLength} decode attention
      * scratch on the device. Families whose decode attention is always split-KV or flash allocate
      * only the fixed-size split scratch and override this to {@code false}.
@@ -228,6 +238,14 @@ public interface Configuration {
     // @formatter:on
     default long additionalBatchWorkspaceBytes(int batchSize) {
         return 0L;
+    }
+
+    /**
+     * Representation-aware {@link #additionalBatchWorkspaceBytes(int)}, allowing families that
+     * allocate FP16-only attention scratch to omit it for other cache representations (e.g. Q8_0).
+     */
+    default long additionalBatchWorkspaceBytes(int batchSize, DataType keyValueRepresentation) {
+        return additionalBatchWorkspaceBytes(batchSize);
     }
 
     // @formatter:off

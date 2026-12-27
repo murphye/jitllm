@@ -42,6 +42,13 @@ public final class Qwen4ExpIndexerKernels {
     /** Lanes of the key, query and selection workgroups. */
     public static final int LOCAL = 128;
 
+    /**
+     * Maximum query rows scored and selected per tile during batched prefill. Bounding the score
+     * scratch to {@code SCORE_TILE_ROWS * blocks} floats keeps 1M-context indexer scratch at 64 MiB
+     * instead of 2.0 GiB (at batch 2048) and prevents int32 allocation overflow.
+     */
+    public static final int SCORE_TILE_ROWS = 64;
+
     private Qwen4ExpIndexerKernels() {}
 
     /** The sum of {@code values} over the workgroup, in every lane. */
@@ -545,10 +552,35 @@ public final class Qwen4ExpIndexerKernels {
             int budget,
             int blocks,
             int keyOffset) {
+        scoresBatchTile(
+                context, query, blockKeys, scores, batchInfo, denseInfo, heads, headDim, ratio,
+                budget, blocks, keyOffset, 0);
+    }
+
+    /**
+     * {@link #scores} for one tile of query rows starting at {@code rowBase}, writing tile-local
+     * row {@code localRow = id / blocks} into {@code scores[localRow * blocks + b]}. Bounding the
+     * tile to {@link #SCORE_TILE_ROWS} keeps score scratch O(blocks) independent of chunk width.
+     */
+    public static void scoresBatchTile(
+            KernelContext context,
+            FloatArray query,
+            FloatArray blockKeys,
+            FloatArray scores,
+            IntArray batchInfo,
+            IntArray denseInfo,
+            int heads,
+            int headDim,
+            int ratio,
+            int budget,
+            int blocks,
+            int keyOffset,
+            int rowBase) {
         int id = context.globalIdx;
-        int row = id / blocks;
-        int b = id - row * blocks;
-        if (row >= denseInfo.get(1) && row < batchInfo.get(1)) {
+        int localRow = id / blocks;
+        int b = id - localRow * blocks;
+        int row = rowBase + localRow;
+        if (id < scores.getSize() && row >= denseInfo.get(1) && row < batchInfo.get(1)) {
             int complete = (batchInfo.get(0) + row + 1) / ratio;
             if (complete > budget && b < complete) {
                 int base = row * heads * headDim;
@@ -585,7 +617,47 @@ public final class Qwen4ExpIndexerKernels {
             int kvDim,
             int blockCfg,
             int blockStride) {
-        int b = context.groupIdx;
+        selectBatchTile(
+                context,
+                scores,
+                batchInfo,
+                denseInfo,
+                blockTable,
+                table,
+                selected,
+                ratio,
+                budget,
+                blocks,
+                layer,
+                kvDim,
+                blockCfg,
+                blockStride,
+                0);
+    }
+
+    /**
+     * {@link #select} for one tile of query rows starting at {@code rowBase}, reading tile-local
+     * scores from {@code scores[localRow * blocks]} and writing the global row's table at {@code
+     * (rowBase + localRow) * (budget + 1)}.
+     */
+    public static void selectBatchTile(
+            KernelContext context,
+            FloatArray scores,
+            IntArray batchInfo,
+            IntArray denseInfo,
+            IntArray blockTable,
+            IntArray table,
+            IntArray selected,
+            int ratio,
+            int budget,
+            int blocks,
+            int layer,
+            int kvDim,
+            int blockCfg,
+            int blockStride,
+            int rowBase) {
+        int localRow = context.groupIdx;
+        int b = rowBase + localRow;
         float[] reduceMin = context.allocateFloatLocalArray(LOCAL);
         float[] reduceMax = context.allocateFloatLocalArray(LOCAL);
         int[] counts = context.allocateIntLocalArray(LOCAL);
@@ -598,7 +670,7 @@ public final class Qwen4ExpIndexerKernels {
                     counts,
                     ties,
                     scores,
-                    b * blocks,
+                    localRow * blocks,
                     batchInfo.get(0) + b + 1,
                     blockTable,
                     batchInfo.get(2) * (blockCfg >>> 16),

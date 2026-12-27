@@ -69,7 +69,8 @@ public class Qwen35SyntheticPrefillParityAccelTest {
 
             Qwen35 hostModel = new Qwen35(config, null, both.host(), null);
             Qwen35 deviceModel = new Qwen35(config, null, both.device(), null);
-            Qwen35State hostState = new Qwen35State(config, -1);
+            Qwen35State hostState =
+                    Qwen35State.withDeviceArrays(false, () -> new Qwen35State(config, -1));
             Qwen35State deviceState = new Qwen35State(config, -1);
 
             // The host reference: every position through the single-token forward pass, which is
@@ -133,7 +134,8 @@ public class Qwen35SyntheticPrefillParityAccelTest {
 
             Qwen35 hostModel = new Qwen35(config, null, both.host(), null);
             Qwen35 deviceModel = new Qwen35(config, null, both.device(), null);
-            Qwen35State hostState = new Qwen35State(config, -1);
+            Qwen35State hostState =
+                    Qwen35State.withDeviceArrays(false, () -> new Qwen35State(config, -1));
             Qwen35State deviceState = new Qwen35State(config, -1);
 
             int next = 33;

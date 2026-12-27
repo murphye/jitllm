@@ -87,4 +87,10 @@ public final class Qwen35MoePlanProvider implements TornadoPlanProvider {
     public Optional<String> fp16KeyValueUnsupported(Combination c) {
         return Optional.empty();
     }
+
+    /** The qwen35 layers' Q8_0 key/value cache. */
+    @Override
+    public Optional<String> q8_0KeyValueUnsupported(Combination c) {
+        return Qwen35PlanProvider.q8_0KeyValueOn(c);
+    }
 }

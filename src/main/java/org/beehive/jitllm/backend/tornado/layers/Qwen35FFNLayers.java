@@ -24,6 +24,7 @@ import org.beehive.jitllm.backend.tornado.kernels.Gemma4Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35AttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35DeltaNetKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen35Q8KvKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernels;
@@ -1224,14 +1225,28 @@ public class Qwen35FFNLayers
         return layer;
     }
 
+    /** Per-layer KV arrays bound inside the current task graph (persisted at graph end). */
+    private final List<Object> graphKvStores = new ArrayList<>();
+
     /** What a layer graph leaves on the device for the next one. */
     private void persistLayerOutputs(TaskGraph layer) {
-        layer.persistOnDevice(
-                qwen35State.workspace.wrapX,
-                keyStore(),
-                valueStore(),
-                qwen35State.workspace.wrapConvState,
-                qwen35State.workspace.wrapDeltaState);
+        if (perLayerKv()) {
+            layer.persistOnDevice(
+                    qwen35State.workspace.wrapX,
+                    qwen35State.workspace.wrapConvState,
+                    qwen35State.workspace.wrapDeltaState);
+            if (!graphKvStores.isEmpty()) {
+                layer.persistOnDevice(graphKvStores.toArray());
+                graphKvStores.clear();
+            }
+        } else {
+            layer.persistOnDevice(
+                    qwen35State.workspace.wrapX,
+                    keyStore(),
+                    valueStore(),
+                    qwen35State.workspace.wrapConvState,
+                    qwen35State.workspace.wrapDeltaState);
+        }
         if (frame() != null) {
             layer.persistOnDevice(frame().persisted());
         }
@@ -1443,6 +1458,9 @@ public class Qwen35FFNLayers
      */
     // @formatter:on
     private int attentionSplits() {
+        if (q8Kv()) {
+            return Qwen35Configuration.DECODE_ATTENTION_SPLITS;
+        }
         if (laneHead256Attention()) {
             return LaneAttentionPolicy.head256Splits(Qwen35Configuration.DECODE_ATTENTION_SPLITS);
         }
@@ -1478,13 +1496,53 @@ public class Qwen35FFNLayers
         return state.usesFp16KeyValueCache();
     }
 
-    /** The key store the graphs bind, whichever precision it is in. */
+    /** Whether this state's key/value store is Q8_0 block-quantized. */
+    protected boolean q8Kv() {
+        return state.usesQ8_0KeyValueCache();
+    }
+
+    /** Whether each KV layer holds its own device array instead of one flat array. */
+    protected boolean perLayerKv() {
+        return state.usesPerLayerKeyValueCache();
+    }
+
+    /** The key store the graphs bind when {@link #perLayerKv()} is false. */
     protected Object keyStore() {
         return fp16Kv() ? state.workspace.wrapKeyCacheFP16 : state.workspace.wrapKeyCache;
     }
 
     protected Object valueStore() {
         return fp16Kv() ? state.workspace.wrapValueCacheFP16 : state.workspace.wrapValueCache;
+    }
+
+    private Object layerKeyStore(int kvLayer) {
+        if (q8Kv()) {
+            return qwen35State.workspace.wrapKeyCacheQ8PerLayer[kvLayer];
+        }
+        return qwen35State.workspace.wrapKeyCacheFP16PerLayer[kvLayer];
+    }
+
+    private Object layerValueStore(int kvLayer) {
+        if (q8Kv()) {
+            return qwen35State.workspace.wrapValueCacheQ8PerLayer[kvLayer];
+        }
+        return qwen35State.workspace.wrapValueCacheFP16PerLayer[kvLayer];
+    }
+
+    private uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray fp16KeyArray(int kvLayer) {
+        return qwen35State.workspace.wrapKeyCacheFP16PerLayer != null
+                ? qwen35State.workspace.wrapKeyCacheFP16PerLayer[kvLayer]
+                : qwen35State.workspace.wrapKeyCacheFP16;
+    }
+
+    private uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray fp16ValueArray(int kvLayer) {
+        return qwen35State.workspace.wrapValueCacheFP16PerLayer != null
+                ? qwen35State.workspace.wrapValueCacheFP16PerLayer[kvLayer]
+                : qwen35State.workspace.wrapValueCacheFP16;
+    }
+
+    private int kvLayerArg(int kvLayer) {
+        return perLayerKv() ? 0 : kvLayer;
     }
 
     // @formatter:off
@@ -1902,7 +1960,23 @@ public class Qwen35FFNLayers
         // The key/value store is sized by the blocks that attend, so this layer addresses it by
         // its dense index. Its own index would run four times past the end of the store.
         int kvLayer = config.keyValueLayerIndex(layerIndex);
-        if (fp16Kv()) {
+        int kvLayerIdx = kvLayerArg(kvLayer);
+        if (q8Kv()) {
+            layer.task(
+                    tn("attn_kv_append"),
+                    Qwen35Q8KvKernels::appendKeyValueQ8_0Paged,
+                    context,
+                    qwen35State.workspace.positionHolder,
+                    qwen35State.workspace.wrapK,
+                    qwen35State.workspace.wrapV,
+                    qwen35State.workspace.wrapKeyCacheQ8PerLayer[kvLayer],
+                    qwen35State.workspace.wrapValueCacheQ8PerLayer[kvLayer],
+                    qwen35State.workspace.wrapBlockTable,
+                    kvDim,
+                    kvLayerIdx,
+                    qwen35State.kvBlockCfg,
+                    qwen35State.kvBlockStride);
+        } else if (fp16Kv()) {
             layer.task(
                     tn("attn_kv_append"),
                     Qwen35AttentionKernels::appendKeyValueFP16Paged,
@@ -1910,11 +1984,11 @@ public class Qwen35FFNLayers
                     qwen35State.workspace.positionHolder,
                     qwen35State.workspace.wrapK,
                     qwen35State.workspace.wrapV,
-                    qwen35State.workspace.wrapKeyCacheFP16,
-                    qwen35State.workspace.wrapValueCacheFP16,
+                    fp16KeyArray(kvLayer),
+                    fp16ValueArray(kvLayer),
                     qwen35State.workspace.wrapBlockTable,
                     kvDim,
-                    kvLayer,
+                    kvLayerIdx,
                     qwen35State.kvBlockCfg,
                     qwen35State.kvBlockStride);
         } else {
@@ -1929,7 +2003,7 @@ public class Qwen35FFNLayers
                     qwen35State.workspace.wrapValueCache,
                     qwen35State.workspace.wrapBlockTable,
                     kvDim,
-                    kvLayer,
+                    kvLayerIdx,
                     qwen35State.kvBlockCfg,
                     qwen35State.kvBlockStride);
         }
@@ -1946,14 +2020,42 @@ public class Qwen35FFNLayers
                 new Qwen35LayerFrame.KeyValuePages(
                         qwen35State.workspace.positionHolder,
                         qwen35State.workspace.wrapBlockTable,
-                        kvLayer,
+                        kvLayerIdx,
                         qwen35State.kvBlockCfg,
                         qwen35State.kvBlockStride);
         if (frame() != null) {
             pages = frame().appendSelection(layer, context, layerIndex, pages, this::tn);
         }
         int splits = attentionSplits();
-        if (splits > 1 && laneHead256Attention()) {
+        if (q8Kv()) {
+            layer.task(
+                    tn("attention"),
+                    Qwen35Q8KvKernels::attentionDecodeSplitKVQ8_0PagedWarp,
+                    context,
+                    qwen35State.workspace.wrapAttnQ,
+                    qwen35State.workspace.wrapKeyCacheQ8PerLayer[kvLayer],
+                    qwen35State.workspace.wrapValueCacheQ8PerLayer[kvLayer],
+                    qwen35State.workspace.wrapAttSplit,
+                    config.numberOfHeads(),
+                    headDim,
+                    kvDim,
+                    config.kvMul(),
+                    pages.positionHolder(),
+                    pages.layer(),
+                    pages.blockTable(),
+                    pages.blockCfg(),
+                    pages.blockStride(),
+                    splits);
+            layer.task(
+                    tn("attention_combine"),
+                    TransformerComputeKernelsLayered::combineSplitKVAttention,
+                    context,
+                    qwen35State.workspace.wrapAttSplit,
+                    qwen35State.workspace.wrapXb,
+                    config.numberOfHeads(),
+                    headDim,
+                    splits);
+        } else if (splits > 1 && laneHead256Attention()) {
             // Phase 1 on Metal: several warps per (head, split), each streaming its own subset of
             // the split's positions, folded in the group; partials in the combine's layout.
             if (fp16Kv()) {
@@ -1963,8 +2065,8 @@ public class Qwen35FFNLayers
                                 ::processHeadsFlashAttentionSplitKVFP16PagedLaneHead256,
                         context,
                         qwen35State.workspace.wrapAttnQ,
-                        qwen35State.workspace.wrapKeyCacheFP16,
-                        qwen35State.workspace.wrapValueCacheFP16,
+                        fp16KeyArray(kvLayer),
+                        fp16ValueArray(kvLayer),
                         qwen35State.workspace.wrapAttSplit,
                         config.numberOfHeads(),
                         headDim,
@@ -2014,8 +2116,8 @@ public class Qwen35FFNLayers
                     TransformerPagedKvKernels::processHeadsFlashAttentionSplitKVFP16PagedWarp,
                     context,
                     qwen35State.workspace.wrapAttnQ,
-                    qwen35State.workspace.wrapKeyCacheFP16,
-                    qwen35State.workspace.wrapValueCacheFP16,
+                    fp16KeyArray(kvLayer),
+                    fp16ValueArray(kvLayer),
                     qwen35State.workspace.wrapAttSplit,
                     config.numberOfHeads(),
                     headDim,
@@ -2046,8 +2148,8 @@ public class Qwen35FFNLayers
                             : TransformerPagedKvKernels::processHeadsFlashAttentionFP16Paged,
                     context,
                     qwen35State.workspace.wrapAttnQ,
-                    qwen35State.workspace.wrapKeyCacheFP16,
-                    qwen35State.workspace.wrapValueCacheFP16,
+                    fp16KeyArray(kvLayer),
+                    fp16ValueArray(kvLayer),
                     qwen35State.workspace.wrapXb,
                     config.numberOfHeads(),
                     headDim,
@@ -2496,9 +2598,25 @@ public class Qwen35FFNLayers
             if (provided.length > 0) {
                 layer.consumeFromDevice(source, provided);
             }
+            if (!config.isRecurrentLayer(layerIndex) && perLayerKv()) {
+                int kvLayer = config.keyValueLayerIndex(layerIndex);
+                Object k = layerKeyStore(kvLayer);
+                Object v = layerValueStore(kvLayer);
+                layer.consumeFromDevice(source, k, v);
+                graphKvStores.add(k);
+                graphKvStores.add(v);
+            }
         } else {
             state.workspace.prepacker.configureGraphInputs(
                     layer, state.workspace.prepacking, tensors.toArray());
+            if (!config.isRecurrentLayer(layerIndex) && perLayerKv()) {
+                int kvLayer = config.keyValueLayerIndex(layerIndex);
+                Object k = layerKeyStore(kvLayer);
+                Object v = layerValueStore(kvLayer);
+                layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, k, v);
+                graphKvStores.add(k);
+                graphKvStores.add(v);
+            }
         }
     }
 
@@ -2529,12 +2647,13 @@ public class Qwen35FFNLayers
                     qwen35State.workspace.wrapAttnGate,
                     qwen35State.workspace.wrapK,
                     qwen35State.workspace.wrapV,
-                    keyStore(),
-                    valueStore(),
                     qwen35State.workspace.wrapAtt,
                     qwen35State.workspace.wrapAttSplit,
                     qwen35State.workspace.wrapHb,
                     qwen35State.workspace.wrapHb2);
+            if (!perLayerKv()) {
+                layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, keyStore(), valueStore());
+            }
             if (dp4a()) {
                 layer.transferToDevice(
                         DataTransferMode.FIRST_EXECUTION,
@@ -2593,13 +2712,14 @@ public class Qwen35FFNLayers
                 qwen35State.workspace.wrapAttnGate,
                 qwen35State.workspace.wrapK,
                 qwen35State.workspace.wrapV,
-                keyStore(),
-                valueStore(),
                 qwen35State.workspace.wrapAtt,
                 qwen35State.workspace.wrapAttSplit,
                 qwen35State.workspace.wrapHb,
                 qwen35State.workspace.wrapHb2,
                 qwen35State.workspace.positionHolder);
+        if (!perLayerKv()) {
+            layer.consumeFromDevice(predecessor, keyStore(), valueStore());
+        }
         layer.consumeFromDevice(predecessor, qwen35State.workspace.wrapBlockTable);
         if (dp4a()) {
             layer.consumeFromDevice(
@@ -2653,20 +2773,29 @@ public class Qwen35FFNLayers
         WorkerGrid rope =
                 WorkerGridFactory.genericWorker(
                         config.numberOfHeads() * (config.ropeDimensionCount() / 2), 32);
-        WorkerGrid kvAppend = WorkerGridFactory.genericWorker(config.kvDim(), ELEMENTWISE_LOCAL);
+        WorkerGrid kvAppend =
+                q8Kv()
+                        ? WorkerGridFactory.genericWorker(
+                                (config.kvDim() / Qwen35Q8KvKernels.WARP) * Qwen35Q8KvKernels.WARP,
+                                Qwen35Q8KvKernels.WARP)
+                        : WorkerGridFactory.genericWorker(config.kvDim(), ELEMENTWISE_LOCAL);
         int splits = attentionSplits();
         // Split-KV launches nHeads*splits warps of SPLIT_KV_LOCAL lanes (on Metal, groups of
         // several warps), followed by a combine pass of one workgroup per head. With splits == 1
         // the per-head kernel keeps the worker it has always had.
         WorkerGrid attention =
-                splits > 1 && laneHead256Attention()
-                        ? LaneAttentionPolicy.head256Worker(config.numberOfHeads() * splits)
-                        : splits > 1
-                                ? WorkerGridFactory.genericWorker(
-                                        config.numberOfHeads() * splits * SPLIT_KV_LOCAL,
-                                        SPLIT_KV_LOCAL)
-                                : WorkerGridFactory.createAttentionWorker(
-                                        config.numberOfHeads(), headDim);
+                q8Kv()
+                        ? WorkerGridFactory.genericWorker(
+                                config.numberOfHeads() * splits * Qwen35Q8KvKernels.WARP,
+                                Qwen35Q8KvKernels.WARP)
+                        : splits > 1 && laneHead256Attention()
+                                ? LaneAttentionPolicy.head256Worker(config.numberOfHeads() * splits)
+                                : splits > 1
+                                        ? WorkerGridFactory.genericWorker(
+                                                config.numberOfHeads() * splits * SPLIT_KV_LOCAL,
+                                                SPLIT_KV_LOCAL)
+                                        : WorkerGridFactory.createAttentionWorker(
+                                                config.numberOfHeads(), headDim);
         WorkerGrid attentionCombine =
                 WorkerGridFactory.createAttentionWorker(config.numberOfHeads(), headDim);
         WorkerGrid outputGate =

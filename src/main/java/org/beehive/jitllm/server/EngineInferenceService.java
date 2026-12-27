@@ -97,6 +97,20 @@ public final class EngineInferenceService implements AutoCloseable {
             int contextLength,
             int prefixCacheEntries,
             PrometheusMetricsSink metrics) {
+        if (org.beehive.jitllm.runtime.policy.StorageOptions.fromSystemProperties()
+                .usesQ8_0KeyValueCache()) {
+            throw new IllegalArgumentException(
+                    org.beehive.jitllm.runtime.diagnostics.DiagnosticCode.COMBINATION_UNSUPPORTED
+                            .message(
+                                    "a Q8_0 key/value cache (-D"
+                                            + org.beehive.jitllm.runtime.policy.StorageOptions
+                                                    .Q8_0_PROPERTY
+                                            + "=true) is not supported with continuous batching;"
+                                            + " drop -D"
+                                            + org.beehive.jitllm.runtime.policy.StorageOptions
+                                                    .Q8_0_PROPERTY
+                                            + "=true to use FP16 or FP32 pooled KV storage"));
+        }
         if (batchSize < 2) {
             throw new IllegalArgumentException(
                     "the batched executor needs B >= 2, got "

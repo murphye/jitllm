@@ -224,6 +224,37 @@ public interface TornadoPlanProvider {
     }
 
     /**
+     * Same as {@link #batchPrefillWorkspace(DataType, boolean, Configuration, int, ExecutionPolicy,
+     * boolean)}, with the model file path so families whose extra workspace dimensions live in GGUF
+     * metadata (such as {@code qwen4exp}'s indexer and hyper-connections) can size them from
+     * headers without loading weights.
+     */
+    default Optional<BatchPrefillWorkspace> batchPrefillWorkspace(
+            DataType weights,
+            boolean uniformLayerProjections,
+            Configuration config,
+            Path modelFile,
+            int batchSize,
+            ExecutionPolicy policy,
+            boolean fp16Cache)
+            throws IOException {
+        if (weights == null) {
+            return Optional.empty();
+        }
+        return batchPrefillWorkspace(
+                weights, uniformLayerProjections, config, batchSize, policy, fp16Cache);
+    }
+
+    /**
+     * Persistent family-specific device state bytes beyond {@link
+     * Configuration#recurrentStateBytes()} (for example {@code qwen4exp}'s sparse-attention block
+     * index keys, ring buffer, and PLE history), sized from metadata before allocation.
+     */
+    default long extraDeviceStateBytes(Configuration config, Path modelFile) throws IOException {
+        return 0L;
+    }
+
+    /**
      * Why this family's batched prefill cannot be built for {@code c}, with either key/value cache,
      * or empty when it can. Asked only for a batched prefill on a device backend.
      */
@@ -245,6 +276,14 @@ public interface TornadoPlanProvider {
      */
     default String cudaCompilerFlags() {
         return null;
+    }
+
+    /**
+     * Why this family's layers cannot store and read the key/value cache in Q8_0 block quantization
+     * for {@code c}, or empty when they can.
+     */
+    default Optional<String> q8_0KeyValueUnsupported(Combination c) {
+        return Optional.of("the " + c.architecture() + " layers do not support a Q8_0 KV cache");
     }
 
     /**

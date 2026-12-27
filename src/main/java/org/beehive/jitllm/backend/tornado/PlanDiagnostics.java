@@ -49,7 +49,9 @@ final class PlanDiagnostics {
                 "TornadoVM" + (version.isEmpty() ? " (version unavailable)" : " " + version),
                 mode,
                 width,
-                state.usesFp16KeyValueCache() ? "FP16" : "FP32",
+                state.usesQ8_0KeyValueCache()
+                        ? "Q8_0"
+                        : (state.usesFp16KeyValueCache() ? "FP16" : "FP32"),
                 kernels,
                 attention,
                 // CUDA_GRAPHS is only ever on where plans replay as graphs: CUDA, and HIP.

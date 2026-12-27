@@ -83,16 +83,16 @@ public class Qwen35BatchDecodeActivation implements ActivationTaskGraph {
         DataType embedding = weights.getTokenEmbeddingTable().dataType();
         TornadoWorkspaces.stagingHolds(state.workspace, embedding, dim);
 
-        TaskGraph graph =
-                new TaskGraph(GraphNames.DECODE_ACTIVATION)
-                        .consumeFromDevice(lastBatchLayerId, keyStore(state), valueStore(state))
-                        .consumeFromDevice(lastBatchLayerId, state.workspace.wrapBlockTable)
-                        .consumeFromDevice(
-                                lastBatchLayerId,
-                                state.workspace.wrapConvState,
-                                state.workspace.wrapDeltaState)
-                        .transferToDevice(
-                                DataTransferMode.EVERY_EXECUTION, state.workspace.embeddingX);
+        TaskGraph graph = new TaskGraph(GraphNames.DECODE_ACTIVATION);
+        if (!state.usesPerLayerKeyValueCache()) {
+            graph.consumeFromDevice(lastBatchLayerId, keyStore(state), valueStore(state));
+        }
+        graph.consumeFromDevice(lastBatchLayerId, state.workspace.wrapBlockTable)
+                .consumeFromDevice(
+                        lastBatchLayerId,
+                        state.workspace.wrapConvState,
+                        state.workspace.wrapDeltaState)
+                .transferToDevice(DataTransferMode.EVERY_EXECUTION, state.workspace.embeddingX);
 
         if (Activation.stagedAsBytes(embedding, state.workspace.embeddingX)) {
             graph.task(
@@ -122,6 +122,9 @@ public class Qwen35BatchDecodeActivation implements ActivationTaskGraph {
         if (relayed.length > 0) {
             graph.consumeFromDevice(lastBatchLayerId, relayed);
             graph.persistOnDevice(relayed);
+        }
+        if (state.usesPerLayerKeyValueCache()) {
+            return graph.persistOnDevice(state.workspace.wrapX);
         }
         return graph.persistOnDevice(state.workspace.wrapX, keyStore(state), valueStore(state));
     }

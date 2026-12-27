@@ -105,6 +105,50 @@ public interface PipelineTransport extends AutoCloseable {
     void executeChunks(TornadoExecutionPlan[] plans, int chunks, ChunkStep step);
 
     /**
+     * Runs {@code chunks} chunks through every stage using the synchronized chunk-graph protocol:
+     * {@code step} executes each stage's graphs via {@link #executeChunkGraphs(int,
+     * TornadoExecutionPlan, int[], boolean)}, enabling transports such as {@link HostTransport} to
+     * overlap successive chunks across distinct devices while protecting host staging handoffs.
+     * Whenever a stage aborts, {@code onAbort} (if non-null) is invoked before waiting for sibling
+     * stages so callers can unblock external waiters such as per-chunk staging futures.
+     */
+    default void executeChunks(
+            TornadoExecutionPlan[] plans,
+            int chunks,
+            ChunkStep step,
+            java.util.function.Consumer<Throwable> onAbort) {
+        if (onAbort == null) {
+            executeChunks(plans, chunks, step);
+            return;
+        }
+        executeChunks(
+                plans,
+                chunks,
+                (stage, chunk, plan) -> {
+                    try {
+                        step.run(stage, chunk, plan);
+                    } catch (Throwable t) {
+                        try {
+                            onAbort.accept(t);
+                        } catch (Throwable ignored) {
+                            // Best-effort waiter unblock; preserve the originating failure.
+                        }
+                        throw t;
+                    }
+                });
+    }
+
+    /**
+     * Runs one chunk's graphs for {@code stage} inside {@link #executeChunks}. Transports that
+     * overlap host-memory staging across stages synchronize around the receiving first graph and
+     * sending last graph so successive chunks overlap on distinct devices.
+     */
+    default void executeChunkGraphs(
+            int stage, TornadoExecutionPlan plan, int[] graphs, boolean cudaGraphs) {
+        PipelineTransport.executeGraphs(plan, graphs, cudaGraphs);
+    }
+
+    /**
      * Releases the transport. {@code closePlans} runs at the point where the plans must be closed:
      * after anything that drives them and before anything they captured, such as a communicator.
      */
@@ -129,7 +173,7 @@ public interface PipelineTransport extends AutoCloseable {
     /** The transport {@code kind} names, for the stages on {@code devices}. */
     static PipelineTransport create(DeviceSplit.Transport kind, TornadoDevice[] devices) {
         if (kind == DeviceSplit.Transport.HOST) {
-            return new HostTransport(devices.length);
+            return new HostTransport(devices);
         }
         try {
             return (PipelineTransport)

@@ -21,13 +21,16 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Optional;
 import org.beehive.jitllm.auxiliary.Pair;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensorLoader;
 import org.beehive.jitllm.format.DataTypeMapping;
+import org.beehive.jitllm.format.GGMLRepack;
 import org.beehive.jitllm.format.GGMLTensorEntry;
 import org.beehive.jitllm.format.GGMLType;
 import org.beehive.jitllm.format.GGUF;
+import org.beehive.jitllm.inference.speculative.mtp.MtpOptions;
 import org.beehive.jitllm.inference.weights.Weights;
 import org.beehive.jitllm.inference.weights.standard.Qwen35MoeStandardWeights;
 import org.beehive.jitllm.inference.weights.standard.Qwen4ExpStandardWeights;
@@ -38,11 +41,14 @@ import org.beehive.jitllm.inference.weights.tornado.Qwen35MoeTornadoWeights;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
 import org.beehive.jitllm.model.qwen35.Qwen35;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
+import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Moe;
 import org.beehive.jitllm.model.qwen4exp.Qwen4Exp;
 import org.beehive.jitllm.model.qwen4exp.Qwen4ExpHyperparameters;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
+import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.runtime.tensor.LongIndexedTensor;
+import org.beehive.jitllm.runtime.tensor.Shape;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 import org.beehive.jitllm.tokenizer.Tokenizer;
 
@@ -61,6 +67,9 @@ import org.beehive.jitllm.tokenizer.Tokenizer;
 // @formatter:on
 public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
 
+    private static final System.Logger LOGGER =
+            System.getLogger(Qwen4ExpModelLoader.class.getName());
+
     private static final String ARCH = "qwen4exp";
 
     /** Read with the configuration, before the weights and the model need it. */
@@ -78,13 +87,668 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
     }
 
     /**
-     * Reads {@code qwen4exp} hyperparameters directly from GGUF headers without loading weights,
-     * for preflight memory sizing.
+     * Reads {@code qwen4exp} hyperparameters directly from GGUF headers without loading weights or
+     * retaining open file descriptors, for preflight memory sizing.
      */
     public static Qwen4ExpHyperparameters readHyperparameters(Path modelFile, int layers)
             throws IOException {
-        GGUF gguf = GGUF.loadGGUFMetadata(modelFile);
+        GGUF gguf = GGUF.readMetadataOnly(modelFile);
         return readHyperparameters(gguf.getMetadata(), layers);
+    }
+
+    /** Reads {@code qwen4exp} MoE expert dimensions from GGUF metadata for preflight sizing. */
+    public static Qwen35Experts readExperts(Path modelFile) throws IOException {
+        GGUF gguf = GGUF.readMetadataOnly(modelFile);
+        return readExperts(gguf.getMetadata());
+    }
+
+    private static Qwen35Experts readExperts(Map<String, Object> md) {
+        String p = md.get("general.architecture") + ".";
+        return new Qwen35Experts(
+                ((Number) md.get(p + "expert_count")).intValue(),
+                ((Number) md.get(p + "expert_used_count")).intValue(),
+                ((Number) md.get(p + "expert_feed_forward_length")).intValue(),
+                md.containsKey(p + "expert_shared_feed_forward_length")
+                        ? ((Number) md.get(p + "expert_shared_feed_forward_length")).intValue()
+                        : 0);
+    }
+
+    /**
+     * Single-read metadata summary for {@code qwen4exp} GPU MTP memory preflight, sharing the same
+     * completeness, representation, shape, and block-alignment eligibility checks enforced at
+     * runtime preparation without opening or leaking multiple GGUF file channels.
+     */
+    public record MtpMetadata(
+            boolean eligible,
+            Qwen35Experts experts,
+            Qwen4ExpHyperparameters hyperparameters,
+            boolean hasNextnIndexer,
+            long nextnDeviceWeightBytes) {
+
+        static final MtpMetadata INELIGIBLE = new MtpMetadata(false, null, null, false, 0L);
+    }
+
+    /**
+     * Inspects {@code modelFile} once via {@link GGUF#readMetadataOnly(Path)} and evaluates whether
+     * native GPU MTP will attach at runtime, along with its exact device weight footprint.
+     */
+    public static MtpMetadata inspectMtpMetadata(
+            Path modelFile, Qwen35Configuration config, int maxHcStreams) throws IOException {
+        if (modelFile == null
+                || config.numberOfNextnLayers() < 1
+                || config.numberOfHeadsKey() > 256
+                || (config.recurrentLayerCount() > 0
+                        && config.headKeyDim() != config.headValueDim())) {
+            return MtpMetadata.INELIGIBLE;
+        }
+        GGUF gguf = GGUF.readMetadataOnly(modelFile);
+        int layers = config.numberOfLayers();
+        Qwen4ExpHyperparameters hp = readHyperparameters(gguf.getMetadata(), layers);
+        if (hp.hcCount() > maxHcStreams) {
+            return MtpMetadata.INELIGIBLE;
+        }
+        Qwen35Experts experts = readExperts(gguf.getMetadata());
+        Map<String, GGUF.GGUFTensorInfo> infos = gguf.getTensorInfos();
+        if (mtpMetadataUnsupportedReason(infos, config, experts, hp).isPresent()) {
+            return MtpMetadata.INELIGIBLE;
+        }
+        String prefix = "blk." + layers + ".";
+        boolean hasIdx = hasValidNextnIndexerInfos(infos, prefix, config, hp);
+        long weightBytes = computeNextnDeviceWeightBytes(infos, config, hp, hasIdx);
+        return new MtpMetadata(true, experts, hp, hasIdx, weightBytes);
+    }
+
+    /**
+     * Metadata-only byte size of the optional {@code blk.<trunk>.*} NextN/MTP device weights in
+     * {@code modelFile}, or {@code 0} if the file carries no MTP block. Excludes {@code
+     * blk.<trunk>.indexer.*} when NextN runs dense (missing/invalid indexer, {@code
+     * resolvedNextnCompressRatio == 0}, {@code ropeDimensionCount > indexerHeadDim}, or {@code
+     * contextLength <= hp.indexerTopK()}).
+     */
+    public static long nextnDeviceWeightBytes(
+            Path modelFile, Qwen35Configuration config, Qwen4ExpHyperparameters hp)
+            throws IOException {
+        if (config.numberOfNextnLayers() < 1) {
+            return 0L;
+        }
+        GGUF gguf = GGUF.readMetadataOnly(modelFile);
+        Map<String, GGUF.GGUFTensorInfo> infos = gguf.getTensorInfos();
+        String prefix = "blk." + config.numberOfLayers() + ".";
+        if (!infos.containsKey(prefix + "nextn.eh_proj.weight")) {
+            return 0L;
+        }
+        return computeNextnDeviceWeightBytes(
+                infos, config, hp, hasValidNextnIndexerInfos(infos, prefix, config, hp));
+    }
+
+    private static boolean hasValidNextnIndexerInfos(
+            Map<String, GGUF.GGUFTensorInfo> infos,
+            String blk,
+            Qwen35Configuration cfg,
+            Qwen4ExpHyperparameters hp) {
+        return hp.resolvedNextnCompressRatio(cfg.numberOfLayers()) > 0
+                && cfg.contextLength() > hp.indexerTopK()
+                && cfg.ropeDimensionCount() <= hp.indexerHeadDim()
+                && hasNextnIndexerInfos(infos, blk)
+                && checkInfoIndexer(infos, blk + "indexer.", cfg.dim(), cfg, hp).isEmpty();
+    }
+
+    private static long computeNextnDeviceWeightBytes(
+            Map<String, GGUF.GGUFTensorInfo> infos,
+            Qwen35Configuration config,
+            Qwen4ExpHyperparameters hp,
+            boolean hasCompleteIndexer) {
+        String prefix = "blk." + config.numberOfLayers() + ".";
+        boolean loadIndexer =
+                hasCompleteIndexer
+                        && hp.resolvedNextnCompressRatio(config.numberOfLayers()) > 0
+                        && config.contextLength() > hp.indexerTopK();
+        long bytes = 0L;
+        for (Map.Entry<String, GGUF.GGUFTensorInfo> e : infos.entrySet()) {
+            String name = e.getKey();
+            if (!name.startsWith(prefix)) {
+                continue;
+            }
+            GGUF.GGUFTensorInfo info = e.getValue();
+            long elems = tensorElements(info);
+            if (name.contains(".indexer.")) {
+                if (!loadIndexer) {
+                    continue;
+                }
+                // Indexer projections/norms are uploaded as F32 on the device.
+                bytes += elems * Float.BYTES;
+            } else {
+                GGMLType type = info.ggmlType();
+                bytes += (elems / type.getBlockSize()) * type.getTypeSize();
+            }
+        }
+        return bytes;
+    }
+
+    /** Whether {@code modelFile} carries the {@code blk.<trunk>.nextn.eh_proj.weight} MTP head. */
+    public static boolean hasNextnBlock(Path modelFile, Qwen35Configuration config)
+            throws IOException {
+        if (config.numberOfNextnLayers() < 1) {
+            return false;
+        }
+        GGUF gguf = GGUF.readMetadataOnly(modelFile);
+        return gguf.getTensorInfos()
+                .containsKey("blk." + config.numberOfLayers() + ".nextn.eh_proj.weight");
+    }
+
+    /** Whether {@code modelFile} carries all four {@code blk.<trunk>.indexer.*} tensors. */
+    public static boolean hasNextnIndexer(Path modelFile, Qwen35Configuration config)
+            throws IOException {
+        if (config.numberOfNextnLayers() < 1) {
+            return false;
+        }
+        GGUF gguf = GGUF.readMetadataOnly(modelFile);
+        return hasNextnIndexerInfos(gguf.getTensorInfos(), "blk." + config.numberOfLayers() + ".");
+    }
+
+    private static boolean hasNextnIndexerInfos(
+            Map<String, GGUF.GGUFTensorInfo> infos, String blk) {
+        return infos.containsKey(blk + "indexer.q_proj.weight")
+                && infos.containsKey(blk + "indexer.k_proj.weight")
+                && infos.containsKey(blk + "indexer.q_norm.weight")
+                && infos.containsKey(blk + "indexer.k_norm.weight");
+    }
+
+    /**
+     * Metadata-level mirror of {@code Qwen4ExpMtpExtension.unsupportedWeightsReason}: validates
+     * presence, loaded device {@link DataType}, element counts, and quantized block alignment for
+     * every trunk and NextN tensor so memory preflight matches runtime eligibility.
+     */
+    private static Optional<String> mtpMetadataUnsupportedReason(
+            Map<String, GGUF.GGUFTensorInfo> infos,
+            Qwen35Configuration cfg,
+            Qwen35Experts experts,
+            Qwen4ExpHyperparameters hp) {
+        int dim = cfg.dim();
+        int hc = hp.hcCount();
+        int hcDim = hp.hcDim(dim);
+        int lowRank = hp.hcLowRank();
+        int vocab = cfg.vocabularySize();
+        int layers = cfg.numberOfLayers();
+        String nb = "blk." + layers + ".";
+        if (cfg.recurrentLayerCount() > 0 && cfg.headKeyDim() != cfg.headValueDim()) {
+            return Optional.of("recurrent headKeyDim != headValueDim");
+        }
+
+        Optional<String> err =
+                checkInfoMatrix(
+                        infos,
+                        "token_embd.weight",
+                        dim,
+                        vocab,
+                        Qwen4ExpModelLoader::isSupportedMtpEmbedding);
+        if (err.isPresent()) {
+            return err;
+        }
+        String outName = infos.containsKey("output.weight") ? "output.weight" : "token_embd.weight";
+        err = checkInfoMatrix(infos, outName, dim, vocab, Qwen4ExpModelLoader::isSupportedMtpProj);
+        if (err.isPresent()) {
+            return err;
+        }
+        err =
+                checkInfoF32Vec(infos, nb + "nextn.enorm.weight", dim)
+                        .or(() -> checkInfoF32Vec(infos, nb + "nextn.hnorm.weight", hcDim))
+                        .or(() -> checkInfoEhProj(infos, nb + "nextn.eh_proj.weight", dim))
+                        .or(() -> checkInfoHc(infos, "output_hc_", hcDim, lowRank, hc, false))
+                        .or(() -> checkInfoHc(infos, nb + "hc_attn_", hcDim, lowRank, hc, true))
+                        .or(() -> checkInfoHc(infos, nb + "hc_ffn_", hcDim, lowRank, hc, true))
+                        .or(
+                                () ->
+                                        checkInfoHc(
+                                                infos,
+                                                nb + "nextn.hc_head_",
+                                                hcDim,
+                                                lowRank,
+                                                hc,
+                                                false));
+        if (err.isPresent()) {
+            return err;
+        }
+        // Optional NextN indexer falls back to dense NextN at runtime if absent, misshapen, or
+        // narrower than ropeDimensionCount (see hasValidNextnIndexerInfos), so it never
+        // disqualifies dense MTP eligibility here.
+        if (hp.hasPle()) {
+            String pb = "blk." + hp.pleLayer() + ".";
+            int embDim = hp.pleEmbeddingDim();
+            err =
+                    checkInfoMatrix(
+                                    infos,
+                                    pb + "ple_key.weight",
+                                    embDim,
+                                    hcDim,
+                                    Qwen4ExpModelLoader::isSupportedMtpProj)
+                            .or(
+                                    () ->
+                                            checkInfoMatrix(
+                                                    infos,
+                                                    pb + "ple_value.weight",
+                                                    embDim,
+                                                    dim,
+                                                    Qwen4ExpModelLoader::isSupportedMtpProj))
+                            .or(() -> checkInfoF32Vec(infos, pb + "ple_norm_key.weight", hcDim))
+                            .or(() -> checkInfoF32Vec(infos, pb + "ple_norm_query.weight", hcDim))
+                            .or(() -> checkInfoF32Vec(infos, pb + "ple_norm_conv.weight", hcDim))
+                            .or(
+                                    () ->
+                                            checkInfoPresentShape(
+                                                    infos,
+                                                    pb + "ple_conv1d.weight",
+                                                    hp.pleConvKernel(),
+                                                    hcDim));
+            if (err.isPresent()) {
+                return err;
+            }
+        }
+        int convDim = cfg.deltaNetConvDim();
+        int valDim = cfg.deltaNetValueDim();
+        int valHeads = cfg.numberOfValueHeads();
+        int qGateDim = cfg.queryGateDim();
+        int kvDim = cfg.kvDim();
+        int attnDim = cfg.attentionOutputInputDim();
+        int headDim = cfg.numberOfHeadsKey();
+        for (int l = 0; l < layers; l++) {
+            String blk = "blk." + l + ".";
+            err =
+                    checkInfoHc(infos, blk + "hc_attn_", hcDim, lowRank, hc, true)
+                            .or(
+                                    () ->
+                                            checkInfoHc(
+                                                    infos,
+                                                    blk + "hc_ffn_",
+                                                    hcDim,
+                                                    lowRank,
+                                                    hc,
+                                                    true));
+            if (err.isPresent()) {
+                return err;
+            }
+            if (cfg.isRecurrentLayer(l)) {
+                err =
+                        checkInfoSplitOrSingle(
+                                        infos,
+                                        blk + "attn_qkv.weight",
+                                        blk + "attn_gate.weight",
+                                        blk + "attn_qkv_gate.weight",
+                                        dim,
+                                        convDim,
+                                        valDim,
+                                        Qwen4ExpModelLoader::isSupportedMtpProj)
+                                .or(
+                                        () ->
+                                                checkInfoSplitOrSingle(
+                                                        infos,
+                                                        blk + "ssm_beta.weight",
+                                                        blk + "ssm_alpha.weight",
+                                                        blk + "ssm_beta_alpha.weight",
+                                                        dim,
+                                                        valHeads,
+                                                        valHeads,
+                                                        Qwen4ExpModelLoader::isSupportedMtpProj))
+                                .or(
+                                        () ->
+                                                checkInfoMatrix(
+                                                        infos,
+                                                        blk + "ssm_out.weight",
+                                                        valDim,
+                                                        dim,
+                                                        Qwen4ExpModelLoader::isSupportedMtpProj))
+                                .or(
+                                        () ->
+                                                checkInfoF32Matrix(
+                                                        infos,
+                                                        blk + "ssm_conv1d.weight",
+                                                        cfg.ssmConvKernel(),
+                                                        convDim))
+                                .or(() -> checkInfoF32Vec(infos, blk + "ssm_dt.bias", valHeads))
+                                .or(() -> checkInfoF32Vec(infos, blk + "ssm_a", valHeads))
+                                .or(
+                                        () ->
+                                                checkInfoF32Vec(
+                                                        infos,
+                                                        blk + "ssm_norm.weight",
+                                                        cfg.headValueDim()));
+            } else {
+                err = checkInfoAttention(infos, blk, dim, qGateDim, kvDim, attnDim, headDim);
+                if (err.isEmpty()
+                        && cfg.contextLength() > hp.indexerTopK()
+                        && hp.isSparseAttention(l)) {
+                    err = checkInfoIndexer(infos, blk + "indexer.", dim, cfg, hp);
+                }
+            }
+            if (err.isPresent()) {
+                return err;
+            }
+            err = checkInfoMoe(infos, blk, experts, dim);
+            if (err.isPresent()) {
+                return err;
+            }
+        }
+        return checkInfoAttention(infos, nb, dim, qGateDim, kvDim, attnDim, headDim)
+                .or(() -> checkInfoMoe(infos, nb, experts, dim));
+    }
+
+    private static Optional<String> checkInfoAttention(
+            Map<String, GGUF.GGUFTensorInfo> infos,
+            String blk,
+            int dim,
+            int qGateDim,
+            int kvDim,
+            int attnDim,
+            int headDim) {
+        return checkInfoMatrix(
+                        infos,
+                        blk + "attn_q.weight",
+                        dim,
+                        qGateDim,
+                        Qwen4ExpModelLoader::isSupportedMtpProj)
+                .or(
+                        () ->
+                                checkInfoMatrix(
+                                        infos,
+                                        blk + "attn_k.weight",
+                                        dim,
+                                        kvDim,
+                                        Qwen4ExpModelLoader::isSupportedMtpProj))
+                .or(
+                        () ->
+                                checkInfoMatrix(
+                                        infos,
+                                        blk + "attn_v.weight",
+                                        dim,
+                                        kvDim,
+                                        Qwen4ExpModelLoader::isSupportedMtpProj))
+                .or(
+                        () ->
+                                checkInfoMatrix(
+                                        infos,
+                                        blk + "attn_output.weight",
+                                        attnDim,
+                                        dim,
+                                        Qwen4ExpModelLoader::isSupportedMtpProj))
+                .or(() -> checkInfoF32Vec(infos, blk + "attn_q_norm.weight", headDim))
+                .or(() -> checkInfoF32Vec(infos, blk + "attn_k_norm.weight", headDim));
+    }
+
+    private static Optional<String> checkInfoHc(
+            Map<String, GGUF.GGUFTensorInfo> infos,
+            String prefix,
+            int hcDim,
+            int lowRank,
+            int hc,
+            boolean inject) {
+        Optional<String> err =
+                checkInfoF32Vec(infos, prefix + "norm.weight", hcDim)
+                        .or(
+                                () ->
+                                        checkInfoMatrix(
+                                                infos,
+                                                prefix + "up.weight",
+                                                lowRank,
+                                                hcDim,
+                                                Qwen4ExpModelLoader::isSupportedMtpProj));
+        if (err.isPresent()) {
+            return err;
+        }
+        if (inject) {
+            return checkInfoSplitOrSingle(
+                    infos,
+                    prefix + "down.weight",
+                    prefix + "inject.weight",
+                    prefix + "down_inject.weight",
+                    hcDim,
+                    lowRank,
+                    hc,
+                    Qwen4ExpModelLoader::isSupportedMtpProj);
+        }
+        return checkInfoMatrix(
+                infos,
+                prefix + "down.weight",
+                hcDim,
+                lowRank,
+                Qwen4ExpModelLoader::isSupportedMtpProj);
+    }
+
+    private static Optional<String> checkInfoIndexer(
+            Map<String, GGUF.GGUFTensorInfo> infos,
+            String prefix,
+            int dim,
+            Qwen35Configuration cfg,
+            Qwen4ExpHyperparameters hp) {
+        int idxHeads = hp.indexerHeads();
+        int idxDim = hp.indexerHeadDim();
+        if (cfg.ropeDimensionCount() > idxDim) {
+            return Optional.of(prefix + " headDim smaller than ropeDimensionCount");
+        }
+        return checkInfoPresentShape(infos, prefix + "q_proj.weight", dim, (long) idxHeads * idxDim)
+                .or(() -> checkInfoPresentShape(infos, prefix + "k_proj.weight", dim, idxDim))
+                .or(() -> checkInfoPresentShape(infos, prefix + "q_norm.weight", idxDim))
+                .or(() -> checkInfoPresentShape(infos, prefix + "k_norm.weight", idxDim));
+    }
+
+    private static Optional<String> checkInfoMoe(
+            Map<String, GGUF.GGUFTensorInfo> infos, String blk, Qwen35Experts experts, int dim) {
+        int nExp = experts.count();
+        int hidden = experts.hiddenDim();
+        Optional<String> err =
+                checkInfoF32Matrix(infos, blk + "ffn_gate_inp.weight", dim, nExp)
+                        .or(() -> checkInfoF32Vec(infos, blk + "ffn_gate_inp_shexp.weight", dim));
+        if (err.isPresent()) {
+            return err;
+        }
+        GGUF.GGUFTensorInfo gateE = infos.get(blk + "ffn_gate_exps.weight");
+        GGUF.GGUFTensorInfo upE = infos.get(blk + "ffn_up_exps.weight");
+        GGUF.GGUFTensorInfo downE = infos.get(blk + "ffn_down_exps.weight");
+        if (gateE == null || upE == null || downE == null) {
+            return Optional.of(blk + " missing routed expert tensor");
+        }
+        DataType gateDt = deviceLoadedDataType(gateE.ggmlType());
+        DataType upDt = deviceLoadedDataType(upE.ggmlType());
+        DataType downDt = deviceLoadedDataType(downE.ggmlType());
+        if (gateDt == null || gateDt != upDt || !isSupportedMtpRoutedExpert(gateDt)) {
+            return Optional.of(blk + " unsupported/mismatched routed gate/up type");
+        }
+        if (downDt == null || !isSupportedMtpRoutedExpert(downDt)) {
+            return Optional.of(blk + " unsupported routed down type");
+        }
+        if (dim % mtpBlockSize(gateDt) != 0
+                || !hasShape(gateE.dimensions(), dim, hidden, nExp)
+                || !hasShape(upE.dimensions(), dim, hidden, nExp)) {
+            return Optional.of(blk + " incompatible routed gate/up dimensions");
+        }
+        if (hidden % mtpBlockSize(downDt) != 0
+                || !hasShape(downE.dimensions(), hidden, dim, nExp)) {
+            return Optional.of(blk + " incompatible routed down dimensions");
+        }
+        int shared = experts.sharedHiddenDim();
+        if (shared > 0) {
+            return checkInfoMatrix(
+                            infos,
+                            blk + "ffn_gate_shexp.weight",
+                            dim,
+                            shared,
+                            Qwen4ExpModelLoader::isSupportedMtpProj)
+                    .or(
+                            () ->
+                                    checkInfoMatrix(
+                                            infos,
+                                            blk + "ffn_up_shexp.weight",
+                                            dim,
+                                            shared,
+                                            Qwen4ExpModelLoader::isSupportedMtpProj))
+                    .or(
+                            () ->
+                                    checkInfoMatrix(
+                                            infos,
+                                            blk + "ffn_down_shexp.weight",
+                                            shared,
+                                            dim,
+                                            Qwen4ExpModelLoader::isSupportedMtpProj));
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<String> checkInfoSplitOrSingle(
+            Map<String, GGUF.GGUFTensorInfo> infos,
+            String firstName,
+            String secondName,
+            String mergedName,
+            int inDim,
+            int firstRows,
+            int secondRows,
+            java.util.function.Predicate<DataType> allowed) {
+        if (infos.containsKey(firstName) && infos.containsKey(secondName)) {
+            return checkInfoMatrix(infos, firstName, inDim, firstRows, allowed)
+                    .or(() -> checkInfoMatrix(infos, secondName, inDim, secondRows, allowed));
+        }
+        return checkInfoMatrix(infos, mergedName, inDim, firstRows + secondRows, allowed);
+    }
+
+    private static Optional<String> checkInfoF32Vec(
+            Map<String, GGUF.GGUFTensorInfo> infos, String name, long expectedElems) {
+        GGUF.GGUFTensorInfo info = infos.get(name);
+        if (info == null) {
+            return Optional.of("missing " + name);
+        }
+        if (deviceLoadedDataType(info.ggmlType()) != DataType.F32) {
+            return Optional.of(name + " must be F32");
+        }
+        if (!hasShape(info.dimensions(), expectedElems)) {
+            return Optional.of(name + " shape mismatch");
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<String> checkInfoF32Matrix(
+            Map<String, GGUF.GGUFTensorInfo> infos, String name, int dim0, int dim1) {
+        GGUF.GGUFTensorInfo info = infos.get(name);
+        if (info == null) {
+            return Optional.of("missing " + name);
+        }
+        if (deviceLoadedDataType(info.ggmlType()) != DataType.F32) {
+            return Optional.of(name + " must be F32");
+        }
+        if (!hasShape(info.dimensions(), dim0, dim1)) {
+            return Optional.of(name + " shape mismatch");
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<String> checkInfoPresentShape(
+            Map<String, GGUF.GGUFTensorInfo> infos, String name, long... expectedDims) {
+        GGUF.GGUFTensorInfo info = infos.get(name);
+        if (info == null || !hasShape(info.dimensions(), expectedDims)) {
+            return Optional.of(name + " missing or shape mismatch");
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<String> checkInfoEhProj(
+            Map<String, GGUF.GGUFTensorInfo> infos, String name, int dim) {
+        GGUF.GGUFTensorInfo info = infos.get(name);
+        if (info == null) {
+            return Optional.of("missing " + name);
+        }
+        DataType dt = deviceLoadedDataType(info.ggmlType());
+        if (dt == null || !(dt == DataType.Q4_0 || dt == DataType.Q8_0 || dt == DataType.F16)) {
+            return Optional.of("unsupported " + name + " type");
+        }
+        if (dim % mtpBlockSize(dt) != 0 || !hasShape(info.dimensions(), 2L * dim, dim)) {
+            return Optional.of(name + " incompatible dimensions");
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<String> checkInfoMatrix(
+            Map<String, GGUF.GGUFTensorInfo> infos,
+            String name,
+            int inDim,
+            int outDim,
+            java.util.function.Predicate<DataType> allowed) {
+        GGUF.GGUFTensorInfo info = infos.get(name);
+        if (info == null) {
+            return Optional.of("missing " + name);
+        }
+        DataType dt = deviceLoadedDataType(info.ggmlType());
+        if (dt == null || !allowed.test(dt)) {
+            return Optional.of("unsupported " + name + " type");
+        }
+        if (inDim % mtpBlockSize(dt) != 0 || !hasShape(info.dimensions(), inDim, outDim)) {
+            return Optional.of(name + " incompatible dimensions");
+        }
+        return Optional.empty();
+    }
+
+    private static boolean hasShape(int[] dims, long... expected) {
+        if (dims == null || dims.length != expected.length) {
+            return false;
+        }
+        for (int i = 0; i < expected.length; i++) {
+            if (dims[i] != expected[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static long tensorElements(GGUF.GGUFTensorInfo info) {
+        long elems = 1L;
+        for (int d : info.dimensions()) {
+            elems *= d;
+        }
+        return elems;
+    }
+
+    private static DataType deviceLoadedDataType(GGMLType ggmlType) {
+        GGMLType repacked = GGMLRepack.loadedType(ggmlType, ARCH);
+        return switch (repacked) {
+            case F32 -> DataType.F32;
+            case F16, BF16 -> DataType.F16;
+            case Q8_0 -> DataType.Q8_0;
+            case Q4_0 -> DataType.Q4_0;
+            case Q4_1 -> DataType.Q4_1;
+            case Q5_0 -> DataType.Q5_0;
+            case Q4_K -> DataType.Q4_K;
+            case Q5_K -> DataType.Q5_K;
+            case Q6_K -> DataType.Q6_K;
+            case IQ4_XS -> DataType.IQ4_XS;
+            case MXFP4 -> DataType.MXFP4;
+            default -> null;
+        };
+    }
+
+    private static int mtpBlockSize(DataType dt) {
+        return switch (dt) {
+            case Q8_0, Q4_0, Q4_1, Q5_0 -> 32;
+            case Q4_K, Q5_K, Q6_K, IQ4_XS -> 256;
+            case F16, F32 -> 1;
+            default -> 32;
+        };
+    }
+
+    private static boolean isSupportedMtpProj(DataType dt) {
+        return switch (dt) {
+            case Q8_0, Q4_0, F16, F32, Q6_K, Q5_K, Q4_K, IQ4_XS -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isSupportedMtpRoutedExpert(DataType dt) {
+        return switch (dt) {
+            case IQ4_XS, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isSupportedMtpEmbedding(DataType dt) {
+        return switch (dt) {
+            case Q8_0, Q4_0, Q4_1, Q4_K, Q5_0, Q5_K, Q6_K, F16 -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -97,7 +761,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
     public static long residentQ8FragmentWeights(
             Path modelFile, Qwen35Configuration config, Qwen4ExpHyperparameters hp)
             throws IOException {
-        GGUF gguf = GGUF.loadGGUFMetadata(modelFile);
+        GGUF gguf = GGUF.readMetadataOnly(modelFile);
         Map<String, GGUF.GGUFTensorInfo> infos = gguf.getTensorInfos();
         int dim = config.dim();
         int hcDim = hp.hcDim(dim);
@@ -239,7 +903,9 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
         require(
                 indexerHeads > 0 && indexerHeadDim > 0 && indexerTopK > 0,
                 p + "attention.indexer.* must all be greater than zero");
-        int[] ratios = perLayer(metadata.get(p + "attention.compress_ratios"), layers);
+        Object rawRatios = metadata.get(p + "attention.compress_ratios");
+        int[] ratios = perLayer(rawRatios, layers);
+        int nextnRatio = nextnRatioOf(rawRatios, layers);
         // One block size for the whole model, above one, dividing the budget into whole blocks.
         int kpool = 0;
         for (int r : ratios) {
@@ -257,6 +923,23 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                         + kpool
                         + " and "
                         + indexerTopK);
+        if (nextnRatio > 0
+                && (nextnRatio > 64 || nextnRatio == 1 || indexerTopK % nextnRatio != 0)) {
+            LOGGER.log(
+                    System.Logger.Level.WARNING,
+                    "Ignoring unsupported optional NextN attention.compress_ratios entry {0}"
+                            + " (indexerTopK={1}); NextN will run dense",
+                    nextnRatio,
+                    indexerTopK);
+            nextnRatio = 0;
+        } else if (nextnRatio < -1) {
+            LOGGER.log(
+                    System.Logger.Level.WARNING,
+                    "Ignoring negative optional NextN attention.compress_ratios entry {0};"
+                            + " NextN will run dense",
+                    nextnRatio);
+            nextnRatio = 0;
+        }
 
         int pleLayer = -1;
         int ngram = 0;
@@ -312,6 +995,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                 indexerHeadDim,
                 indexerTopK,
                 ratios,
+                nextnRatio,
                 pleLayer,
                 ngram,
                 perGram,
@@ -457,7 +1141,51 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                             tableScale);
         }
 
-        return new Qwen4ExpStandardWeights(trunk, hcAttn, hcFfn, hcHead, indexer, ple);
+        Qwen4ExpStandardWeights.Nextn nextn = null;
+        if (config.numberOfNextnLayers() > 0) {
+            Qwen35Experts experts = readExperts(gguf.getMetadata());
+            if (hasCompleteAndShapedNextnTensors(
+                    tensorEntries, config, experts, hp, trunk.experts().sharedGate() != null)) {
+                String blk = "blk." + layers + ".";
+                try {
+                    Indexer nextnIndexer = null;
+                    int nextnRatio = hp.resolvedNextnCompressRatio(layers);
+                    if (nextnRatio > 0
+                            && hasValidIndexerEntries(
+                                    tensorEntries, blk + "indexer.", config, hp)) {
+                        nextnIndexer =
+                                new Indexer(
+                                        tensor(tensorEntries, blk + "indexer.q_proj.weight"),
+                                        tensor(tensorEntries, blk + "indexer.k_proj.weight"),
+                                        tensor(tensorEntries, blk + "indexer.q_norm.weight"),
+                                        tensor(tensorEntries, blk + "indexer.k_norm.weight"));
+                    } else {
+                        nextnRatio = 0;
+                    }
+                    nextn =
+                            new Qwen4ExpStandardWeights.Nextn(
+                                    layers,
+                                    tensor(tensorEntries, blk + "nextn.enorm.weight"),
+                                    tensor(tensorEntries, blk + "nextn.hnorm.weight"),
+                                    tensor(tensorEntries, blk + "nextn.eh_proj.weight"),
+                                    hyperConnection(tensorEntries, blk + "hc_attn_", true),
+                                    hyperConnection(tensorEntries, blk + "hc_ffn_", true),
+                                    hyperConnection(tensorEntries, blk + "nextn.hc_head_", false),
+                                    nextnIndexer,
+                                    nextnRatio);
+                } catch (RuntimeException e) {
+                    LOGGER.log(
+                            System.Logger.Level.WARNING,
+                            "Skipping incomplete/incompatible optional CPU NextN block blk.{0}:"
+                                    + " {1}",
+                            layers,
+                            e.getMessage());
+                    nextn = null;
+                }
+            }
+        }
+
+        return new Qwen4ExpStandardWeights(trunk, hcAttn, hcFfn, hcHead, indexer, ple, nextn);
     }
 
     @Override
@@ -493,12 +1221,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             GGMLTensorEntry table = entry(tensorEntries, "per_layer_token_embd.weight");
             GGMLTensorEntry scale = tensorEntries.get("per_layer_token_embd.scale");
             float tableScale = scale == null ? 1f : ModelLoader.loadTensor(scale).getFloat(0);
-            FloatTensor conv =
-                    ModelLoader.loadTensor(entry(tensorEntries, blk + "ple_conv1d.weight"));
-            float[] convFloats = new float[conv.size()];
-            for (int i = 0; i < convFloats.length; i++) {
-                convFloats[i] = conv.getFloat(i);
-            }
             ple =
                     new Qwen4ExpTornadoWeights.Ple(
                             device(tensorEntries, blk + "ple_key.weight"),
@@ -506,7 +1228,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                             device(tensorEntries, blk + "ple_norm_key.weight"),
                             device(tensorEntries, blk + "ple_norm_query.weight"),
                             device(tensorEntries, blk + "ple_norm_conv.weight"),
-                            TornadoTensorLoader.fromFloats(convFloats),
+                            floats(tensorEntries, blk + "ple_conv1d.weight"),
                             // Gathered on the host.
                             new LongIndexedTensor(
                                     table.memorySegment(),
@@ -527,18 +1249,199 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                 }
             }
         }
+        Qwen4ExpTornadoWeights.Nextn nextn = null;
+        if (MtpOptions.enabled()
+                && config.numberOfNextnLayers() > 0
+                && hasCompleteNextnTensors(
+                        tensorEntries, layers, trunk.experts().sharedGate() != null)) {
+            String blk = "blk." + layers + ".";
+            try {
+                Qwen4ExpTornadoWeights.Indexer nextnIndexer = null;
+                int nextnRatio = hp.resolvedNextnCompressRatio(layers);
+                if (nextnRatio > 0
+                        && config.contextLength() > hp.indexerTopK()
+                        && hasValidIndexerEntries(tensorEntries, blk + "indexer.", config, hp)) {
+                    nextnIndexer =
+                            new Qwen4ExpTornadoWeights.Indexer(
+                                    floats(tensorEntries, blk + "indexer.q_proj.weight"),
+                                    floats(tensorEntries, blk + "indexer.k_proj.weight"),
+                                    floats(tensorEntries, blk + "indexer.q_norm.weight"),
+                                    floats(tensorEntries, blk + "indexer.k_norm.weight"));
+                } else {
+                    nextnRatio = 0;
+                }
+                nextn =
+                        new Qwen4ExpTornadoWeights.Nextn(
+                                layers,
+                                device(tensorEntries, blk + "nextn.enorm.weight"),
+                                device(tensorEntries, blk + "nextn.hnorm.weight"),
+                                device(tensorEntries, blk + "nextn.eh_proj.weight"),
+                                deviceHyperConnection(tensorEntries, blk + "hc_attn_", true),
+                                deviceHyperConnection(tensorEntries, blk + "hc_ffn_", true),
+                                deviceHyperConnection(tensorEntries, blk + "nextn.hc_head_", false),
+                                nextnIndexer,
+                                nextnRatio);
+            } catch (RuntimeException e) {
+                LOGGER.log(
+                        System.Logger.Level.WARNING,
+                        "Skipping incompatible optional NextN/MTP block blk.{0}: {1}",
+                        layers,
+                        e.getMessage());
+                nextn = null;
+            }
+        }
         return new Qwen4ExpTornadoWeights(
-                trunk, hcAttn, hcFfn, hcHead, indexer, ple, residentBytes(tensorEntries, layers));
+                trunk,
+                hcAttn,
+                hcFfn,
+                hcHead,
+                indexer,
+                ple,
+                nextn,
+                residentBytes(tensorEntries, layers));
+    }
+
+    private static boolean hasCompleteNextnTensors(
+            Map<String, GGMLTensorEntry> entries, int layers, boolean hasSharedExperts) {
+        String blk = "blk." + layers + ".";
+        boolean base =
+                entries.containsKey(blk + "nextn.enorm.weight")
+                        && entries.containsKey(blk + "nextn.hnorm.weight")
+                        && entries.containsKey(blk + "nextn.eh_proj.weight")
+                        && hasHcTensors(entries, blk + "hc_attn_", true)
+                        && hasHcTensors(entries, blk + "hc_ffn_", true)
+                        && hasHcTensors(entries, blk + "nextn.hc_head_", false)
+                        && entries.containsKey(blk + "attn_q.weight")
+                        && entries.containsKey(blk + "attn_k.weight")
+                        && entries.containsKey(blk + "attn_v.weight")
+                        && entries.containsKey(blk + "attn_output.weight")
+                        && entries.containsKey(blk + "attn_q_norm.weight")
+                        && entries.containsKey(blk + "attn_k_norm.weight")
+                        && entries.containsKey(blk + "ffn_gate_inp.weight")
+                        && entries.containsKey(blk + "ffn_gate_inp_shexp.weight")
+                        && entries.containsKey(blk + "ffn_gate_exps.weight")
+                        && entries.containsKey(blk + "ffn_up_exps.weight")
+                        && entries.containsKey(blk + "ffn_down_exps.weight");
+        if (!base || !hasSharedExperts) {
+            return base;
+        }
+        return entries.containsKey(blk + "ffn_gate_shexp.weight")
+                && entries.containsKey(blk + "ffn_up_shexp.weight")
+                && entries.containsKey(blk + "ffn_down_shexp.weight");
+    }
+
+    private static boolean hasHcTensors(
+            Map<String, GGMLTensorEntry> entries, String prefix, boolean inject) {
+        boolean base =
+                entries.containsKey(prefix + "norm.weight")
+                        && entries.containsKey(prefix + "down.weight")
+                        && entries.containsKey(prefix + "up.weight");
+        return inject ? (base && entries.containsKey(prefix + "inject.weight")) : base;
+    }
+
+    /**
+     * Validates that every optional NextN tensor exists and matches its exact expected GGUF shape
+     * before exposing {@link Qwen4ExpStandardWeights.Nextn} on CPU (where tensors are flattened).
+     */
+    private static boolean hasCompleteAndShapedNextnTensors(
+            Map<String, GGMLTensorEntry> entries,
+            Qwen35Configuration cfg,
+            Qwen35Experts experts,
+            Qwen4ExpHyperparameters hp,
+            boolean hasSharedExperts) {
+        int layers = cfg.numberOfLayers();
+        if (!hasCompleteNextnTensors(entries, layers, hasSharedExperts)) {
+            return false;
+        }
+        int dim = cfg.dim();
+        int hc = hp.hcCount();
+        int hcDim = hp.hcDim(dim);
+        int lowRank = hp.hcLowRank();
+        int headDim = cfg.numberOfHeadsKey();
+        int nExp = experts.count();
+        int hidden = experts.hiddenDim();
+        String blk = "blk." + layers + ".";
+        boolean ok =
+                hasEntryShape(entries, blk + "nextn.enorm.weight", dim)
+                        && hasEntryShape(entries, blk + "nextn.hnorm.weight", hcDim)
+                        && hasEntryShape(entries, blk + "nextn.eh_proj.weight", 2L * dim, dim)
+                        && hasHcEntryShapes(entries, blk + "hc_attn_", hcDim, lowRank, hc, true)
+                        && hasHcEntryShapes(entries, blk + "hc_ffn_", hcDim, lowRank, hc, true)
+                        && hasHcEntryShapes(
+                                entries, blk + "nextn.hc_head_", hcDim, lowRank, hc, false)
+                        && hasEntryShape(entries, blk + "attn_q.weight", dim, cfg.queryGateDim())
+                        && hasEntryShape(entries, blk + "attn_k.weight", dim, cfg.kvDim())
+                        && hasEntryShape(entries, blk + "attn_v.weight", dim, cfg.kvDim())
+                        && hasEntryShape(
+                                entries,
+                                blk + "attn_output.weight",
+                                cfg.attentionOutputInputDim(),
+                                dim)
+                        && hasEntryShape(entries, blk + "attn_q_norm.weight", headDim)
+                        && hasEntryShape(entries, blk + "attn_k_norm.weight", headDim)
+                        && hasEntryShape(entries, blk + "ffn_gate_inp.weight", dim, nExp)
+                        && hasEntryShape(entries, blk + "ffn_gate_inp_shexp.weight", dim)
+                        && hasEntryShape(entries, blk + "ffn_gate_exps.weight", dim, hidden, nExp)
+                        && hasEntryShape(entries, blk + "ffn_up_exps.weight", dim, hidden, nExp)
+                        && hasEntryShape(entries, blk + "ffn_down_exps.weight", hidden, dim, nExp);
+        if (!ok) {
+            return false;
+        }
+        int shared = experts.sharedHiddenDim();
+        if (hasSharedExperts && shared > 0) {
+            return hasEntryShape(entries, blk + "ffn_gate_shexp.weight", dim, shared)
+                    && hasEntryShape(entries, blk + "ffn_up_shexp.weight", dim, shared)
+                    && hasEntryShape(entries, blk + "ffn_down_shexp.weight", shared, dim);
+        }
+        return true;
+    }
+
+    private static boolean hasHcEntryShapes(
+            Map<String, GGMLTensorEntry> entries,
+            String prefix,
+            int hcDim,
+            int lowRank,
+            int hc,
+            boolean inject) {
+        boolean base =
+                hasEntryShape(entries, prefix + "norm.weight", hcDim)
+                        && hasEntryShape(entries, prefix + "down.weight", hcDim, lowRank)
+                        && hasEntryShape(entries, prefix + "up.weight", lowRank, hcDim);
+        return inject
+                ? (base && hasEntryShape(entries, prefix + "inject.weight", hcDim, hc))
+                : base;
+    }
+
+    private static boolean hasValidIndexerEntries(
+            Map<String, GGMLTensorEntry> entries,
+            String prefix,
+            Qwen35Configuration cfg,
+            Qwen4ExpHyperparameters hp) {
+        int dim = cfg.dim();
+        int idxHeads = hp.indexerHeads();
+        int idxDim = hp.indexerHeadDim();
+        return cfg.ropeDimensionCount() <= idxDim
+                && hasEntryShape(entries, prefix + "q_proj.weight", dim, (long) idxHeads * idxDim)
+                && hasEntryShape(entries, prefix + "k_proj.weight", dim, idxDim)
+                && hasEntryShape(entries, prefix + "q_norm.weight", idxDim)
+                && hasEntryShape(entries, prefix + "k_norm.weight", idxDim);
+    }
+
+    private static boolean hasEntryShape(
+            Map<String, GGMLTensorEntry> entries, String name, long... expected) {
+        GGMLTensorEntry e = entries.get(name);
+        return e != null && hasShape(e.shape(), expected);
     }
 
     /** A small tensor as device floats, whatever the file stores it in (BF16 for the indexer). */
     private static TornadoTensor floats(Map<String, GGMLTensorEntry> entries, String name) {
-        FloatTensor source = ModelLoader.loadTensor(entry(entries, name));
+        GGMLTensorEntry tensorEntry = entry(entries, name);
+        FloatTensor source = ModelLoader.loadTensor(tensorEntry);
         float[] values = new float[source.size()];
         for (int i = 0; i < values.length; i++) {
             values[i] = source.getFloat(i);
         }
-        return TornadoTensorLoader.fromFloats(values);
+        return TornadoTensorLoader.fromFloats(values, Shape.of(tensorEntry.shape()));
     }
 
     // @formatter:off
@@ -753,6 +1656,23 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             System.arraycopy(given, 0, out, 0, Math.min(layers, given.length));
         }
         return out;
+    }
+
+    /**
+     * Explicit {@code attention.compress_ratios} entry at index {@code layers} for the optional
+     * NextN block, or {@code -1} when the metadata does not specify one.
+     */
+    private static int nextnRatioOf(Object value, int layers) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        if (value != null) {
+            int[] given = intsOf(value);
+            if (given.length > layers) {
+                return given[layers];
+            }
+        }
+        return -1;
     }
 
     private static int[] intsOf(Object value) {

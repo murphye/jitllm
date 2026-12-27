@@ -69,4 +69,34 @@ public interface SpeculativeDecoder {
             Sampler sampler,
             Consumer<String> echoSink,
             IntConsumer onTokenGenerated);
+
+    /**
+     * Overload preserving the caller's prompt-accounting mode ({@code promptChargedInFull}) from
+     * {@code TokenGenerationLoop.generateWithPrefill}: when {@code false}, only prefilled positions
+     * count against {@code maxTokens} (matching the non-speculative batched path).
+     */
+    default List<Integer> generate(
+            Model model,
+            State state,
+            GenerationCursor cursor,
+            int startPosition,
+            List<Integer> promptTokens,
+            Set<Integer> stopTokens,
+            int maxTokens,
+            Sampler sampler,
+            Consumer<String> echoSink,
+            IntConsumer onTokenGenerated,
+            boolean promptChargedInFull) {
+        return generate(
+                model,
+                state,
+                cursor,
+                startPosition,
+                promptTokens,
+                stopTokens,
+                maxTokens,
+                sampler,
+                echoSink,
+                onTokenGenerated);
+    }
 }

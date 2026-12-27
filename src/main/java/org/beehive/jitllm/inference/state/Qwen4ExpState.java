@@ -44,6 +44,9 @@ public final class Qwen4ExpState extends Qwen35MoeState {
     /** The {@code hc} residual streams, {@code hc * dim}, stream-major. */
     public final FloatTensor hcResidual;
 
+    /** Separate {@code hc}-stream residual for NextN/MTP CPU drafting (never disturbs trunk). */
+    public final FloatTensor nextnHcResidual;
+
     /** The grouped-normalized streams the mixer projects. */
     public final FloatTensor hcNormed;
 
@@ -82,7 +85,10 @@ public final class Qwen4ExpState extends Qwen35MoeState {
 
     public final FloatTensor indexerQuery;
     public final FloatTensor indexerPooled;
-    public final float[] indexerBlockScores;
+    public float[] indexerBlockScores;
+
+    /** Context length cached for lazy NextN CPU indexer allocation. */
+    private final int contextLength;
 
     /** Which positions the current query may attend to. */
     public final boolean[] attendable;
@@ -102,6 +108,7 @@ public final class Qwen4ExpState extends Qwen35MoeState {
         int context = config.contextLength();
 
         this.hcResidual = ArrayFloatTensor.allocate(hcDim);
+        this.nextnHcResidual = ArrayFloatTensor.allocate(hcDim);
         this.hcNormed = ArrayFloatTensor.allocate(hcDim);
         this.hcLow = ArrayFloatTensor.allocate(hp.hcLowRank());
         this.hcGate = ArrayFloatTensor.allocate(hcDim);
@@ -118,8 +125,10 @@ public final class Qwen4ExpState extends Qwen35MoeState {
         this.pleConvState = new float[hp.pleConvHistory() * hcDim];
 
         int layers = hp.compressRatios().length;
-        this.indexerKeys = new float[layers][];
-        this.indexerBlockKeys = new float[layers][];
+        int totalBlocks = config instanceof Qwen35Configuration q35 ? q35.numberOfBlocks() : layers;
+        this.contextLength = context;
+        this.indexerKeys = new float[totalBlocks][];
+        this.indexerBlockKeys = new float[totalBlocks][];
         int maxBlocks = 1;
         for (int l = 0; l < layers; l++) {
             // The device keeps its own (allocateIndexer).
@@ -142,6 +151,22 @@ public final class Qwen4ExpState extends Qwen35MoeState {
             allocateIndexer(workspace, config, hp, firstLayer, endLayer);
             if (prefillBatchWidth > 1) {
                 allocateDeviceBatch(workspace, config, hp, prefillBatchWidth);
+            }
+        }
+    }
+
+    /**
+     * Lazily allocates host sparse-indexer arrays for a non-trunk block (e.g. {@code blk.<trunk>}
+     * NextN) only when CPU drafting actually invokes sparse selection on that block, avoiding
+     * hundreds of MiB of unused allocation on ordinary long-context CPU sessions.
+     */
+    public void ensureIndexerStorage(int blockIndex, int ratio) {
+        if (indexerKeys[blockIndex] == null) {
+            int blocks = contextLength / ratio + 1;
+            indexerKeys[blockIndex] = new float[contextLength * hyperparameters.indexerHeadDim()];
+            indexerBlockKeys[blockIndex] = new float[blocks * hyperparameters.indexerHeadDim()];
+            if (indexerBlockScores.length < blocks) {
+                indexerBlockScores = new float[blocks];
             }
         }
     }

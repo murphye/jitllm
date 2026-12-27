@@ -63,6 +63,23 @@ public final class Qwen4ExpTornadoWeights extends Qwen35MoeTornadoWeights {
             TornadoTensor keyNorm) {}
 
     /**
+     * Device tensors for the optional Multi-Token Prediction (NextN) block ({@code blk.<trunk>.*}).
+     * Attention projections and MoE experts are already retained at index {@code blockIndex} in the
+     * parent {@link Qwen35MoeTornadoWeights} arrays; tensors here are zero-copy mapped slices and
+     * are uploaded to the device only when MTP speculative decoding is enabled.
+     */
+    public record Nextn(
+            int blockIndex,
+            TornadoTensor enorm,
+            TornadoTensor hnorm,
+            TornadoTensor ehProj,
+            HyperConnection hcAttn,
+            HyperConnection hcFfn,
+            HyperConnection hcHead,
+            Indexer indexer,
+            int compressRatio) {}
+
+    /**
      * Per layer, its indexer; {@code null} for a layer that attends densely, and for every layer
      * when the context is no longer than the indexer's top-k, where dense attention is exact.
      */
@@ -75,6 +92,9 @@ public final class Qwen4ExpTornadoWeights extends Qwen35MoeTornadoWeights {
     /** The PLE module, or {@code null} for a model without one. */
     public final Ple ple;
 
+    /** Optional NextN/MTP block weights ({@code blk.<trunk>.*}), or {@code null} when absent. */
+    public final Nextn nextn;
+
     /** Bytes of the device's tensors besides the routed experts, which always stay mapped. */
     public final long residentBytes;
 
@@ -86,6 +106,18 @@ public final class Qwen4ExpTornadoWeights extends Qwen35MoeTornadoWeights {
             Indexer[] indexer,
             Ple ple,
             long residentBytes) {
+        this(trunk, hcAttn, hcFfn, hcHead, indexer, ple, null, residentBytes);
+    }
+
+    public Qwen4ExpTornadoWeights(
+            Qwen35MoeTornadoWeights trunk,
+            HyperConnection[] hcAttn,
+            HyperConnection[] hcFfn,
+            HyperConnection hcHead,
+            Indexer[] indexer,
+            Ple ple,
+            Nextn nextn,
+            long residentBytes) {
         super(trunk, trunk.experts());
         this.residentBytes = residentBytes;
         this.indexer = indexer;
@@ -93,5 +125,6 @@ public final class Qwen4ExpTornadoWeights extends Qwen35MoeTornadoWeights {
         this.hcFfn = hcFfn;
         this.hcHead = hcHead;
         this.ple = ple;
+        this.nextn = nextn;
     }
 }

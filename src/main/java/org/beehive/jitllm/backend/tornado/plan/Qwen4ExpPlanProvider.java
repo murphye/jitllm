@@ -29,11 +29,14 @@ import org.beehive.jitllm.backend.tornado.layers.Qwen35BatchPrefillLayers;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35MoeBatchFeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpExpertStaging;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
+import org.beehive.jitllm.backend.tornado.memory.SpeculativeMemoryFootprint;
+import org.beehive.jitllm.backend.tornado.mtp.Qwen4ExpMtpExtension;
 import org.beehive.jitllm.backend.tornado.ops.Target;
 import org.beehive.jitllm.backend.tornado.plan.components.Qwen4ExpPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.scheduling.BatchPrefillGemmPolicy;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
+import org.beehive.jitllm.inference.speculative.mtp.MtpOptions;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.model.Configuration;
@@ -79,6 +82,11 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
 
     @Override
     public Set<DataType> prepackableTypes(ExecutionPolicy policy) {
+        if (MtpOptions.enabled()) {
+            // Keep raw GGUF Q8_0/Q4_0 weights unprepacked when MTP small-batch verify graphs are
+            // active so verify kernels read standard block layouts across CUDA and HIP alike.
+            return Set.of();
+        }
         return Set.of(DataType.Q8_0, DataType.Q4_0);
     }
 
@@ -105,6 +113,11 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
      */
     @Override
     public Optional<String> splitUnsupported(DataType weights, ExecutionPolicy policy, int stages) {
+        if (stages > 1 && MtpOptions.enabled()) {
+            return Optional.of(
+                    "qwen4exp GPU MTP speculative decoding (-Djitllm.mtp=true) requires a single"
+                            + " device; omit multi-GPU splitting or disable -Djitllm.mtp");
+        }
         if (stages > 1 && Qwen4ExpExpertStaging.applies()) {
             return Optional.of(
                     "qwen4exp pipeline splitting does not support unified-memory expert staging;"
@@ -196,6 +209,18 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
     @Override
     public Optional<String> metalFp16KeyValueUnsupported(Combination c) {
         return Optional.empty();
+    }
+
+    @Override
+    public SpeculativeMemoryFootprint speculativeMemoryFootprint(
+            Configuration config, Path modelFile, ExecutionPolicy policy) throws IOException {
+        if (!(config instanceof Qwen35Configuration q35) || modelFile == null) {
+            return SpeculativeMemoryFootprint.NONE;
+        }
+        if (!MtpOptions.enabled()) {
+            return SpeculativeMemoryFootprint.NONE;
+        }
+        return Qwen4ExpMtpExtension.memoryFootprint(q35, modelFile, policy);
     }
 
     @Override

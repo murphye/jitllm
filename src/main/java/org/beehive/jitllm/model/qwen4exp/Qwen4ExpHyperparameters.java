@@ -47,6 +47,7 @@ public record Qwen4ExpHyperparameters(
         int indexerHeadDim,
         int indexerTopK,
         int[] compressRatios,
+        int nextnCompressRatio,
         int pleLayer,
         int pleNgramSize,
         int pleHeadsPerNgram,
@@ -56,6 +57,42 @@ public record Qwen4ExpHyperparameters(
         long[] pleLayerMultipliers,
         long[] pleHeadOffsets,
         long[] pleHeadVocabSizes) {
+
+    /** Backwards-compatible constructor when no explicit NextN compression ratio is provided. */
+    public Qwen4ExpHyperparameters(
+            int hcCount,
+            int hcLowRank,
+            int indexerHeads,
+            int indexerHeadDim,
+            int indexerTopK,
+            int[] compressRatios,
+            int pleLayer,
+            int pleNgramSize,
+            int pleHeadsPerNgram,
+            int pleConvKernel,
+            int pleEosTokenId,
+            int pleHeadDim,
+            long[] pleLayerMultipliers,
+            long[] pleHeadOffsets,
+            long[] pleHeadVocabSizes) {
+        this(
+                hcCount,
+                hcLowRank,
+                indexerHeads,
+                indexerHeadDim,
+                indexerTopK,
+                compressRatios,
+                -1,
+                pleLayer,
+                pleNgramSize,
+                pleHeadsPerNgram,
+                pleConvKernel,
+                pleEosTokenId,
+                pleHeadDim,
+                pleLayerMultipliers,
+                pleHeadOffsets,
+                pleHeadVocabSizes);
+    }
 
     /** The width of the hyper-connection residual: {@code hcCount} streams of {@code dim}. */
     public int hcDim(int dim) {
@@ -69,6 +106,15 @@ public record Qwen4ExpHyperparameters(
 
     public int compressRatio(int l) {
         return l < compressRatios.length ? compressRatios[l] : 0;
+    }
+
+    /**
+     * Effective compression ratio for the optional NextN block: returns the explicit metadata entry
+     * when present ({@code >= 0}, so {@code 0} keeps NextN dense even when trunk layers are
+     * sparse), or falls back to {@link #largestCompressRatio(int)} when the entry was absent.
+     */
+    public int resolvedNextnCompressRatio(int layers) {
+        return nextnCompressRatio >= 0 ? nextnCompressRatio : largestCompressRatio(layers);
     }
 
     /** How many of the first {@code layers} layers choose the positions they attend to. */
